@@ -7,6 +7,7 @@ export interface Socio {
   fecha_vencimiento: string; // YYYY-MM-DD
   qr_token: string;
   ficha_url?: string | null;
+  foto_url?: string | null;
   created_at: string;
 }
 

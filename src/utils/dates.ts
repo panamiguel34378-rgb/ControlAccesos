@@ -101,3 +101,18 @@ export function isSameLocalDay(isoTimestamp: string, targetISODate: string): boo
   const d = new Date(isoTimestamp);
   return toLocalISODate(d) === targetISODate;
 }
+
+export function sanitizeNombre(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 100);
+}
+
+export function sanitizeQrToken(raw: string): string {
+  const trimmed = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  // If a full /carnet/:token URL was pasted/scanned, extract the token segment
+  const carnetMatch = trimmed.match(/\/carnet\/([^/?#\s]+)/i);
+  const candidate = carnetMatch ? carnetMatch[1] : trimmed;
+  if (candidate.length < 4 || candidate.length > 128) return '';
+  if (!/^[a-zA-Z0-9._-]+$/.test(candidate)) return '';
+  return candidate;
+}
+

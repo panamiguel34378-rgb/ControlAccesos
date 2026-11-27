@@ -6,11 +6,22 @@ export interface CompressedImageResult {
   height: number;
 }
 
-const MAX_WIDTH = 1200;
-const INITIAL_QUALITY = 0.75;
-const TARGET_MAX_BYTES = 200 * 1024;
+interface CompressionConfig {
+  maxWidth: number;
+  initialQuality: number;
+  targetMaxBytes: number;
+}
+
+const MAX_INPUT_FILE_BYTES = 25 * 1024 * 1024; // 25 MB safety limit
 
 function loadImageFromFile(file: File): Promise<HTMLImageElement> {
+  if (!file.type.startsWith('image/')) {
+    return Promise.reject(new Error('El archivo seleccionado debe ser una imagen válida.'));
+  }
+  if (file.size > MAX_INPUT_FILE_BYTES) {
+    return Promise.reject(new Error('La imagen supera el límite máximo permitido (25 MB).'));
+  }
+
   return new Promise((resolve, reject) => {
     const objectUrl = URL.createObjectURL(file);
     const img = new Image();
@@ -57,10 +68,13 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-export async function compressFichaImage(file: File): Promise<CompressedImageResult> {
+async function compressImageWithConfig(
+  file: File,
+  config: CompressionConfig
+): Promise<CompressedImageResult> {
   const img = await loadImageFromFile(file);
 
-  const scale = img.naturalWidth > MAX_WIDTH ? MAX_WIDTH / img.naturalWidth : 1;
+  const scale = img.naturalWidth > config.maxWidth ? config.maxWidth / img.naturalWidth : 1;
   const width = Math.max(1, Math.round(img.naturalWidth * scale));
   const height = Math.max(1, Math.round(img.naturalHeight * scale));
 
@@ -73,17 +87,15 @@ export async function compressFichaImage(file: File): Promise<CompressedImageRes
     throw new Error('Tu navegador no soporta compresión por canvas.');
   }
 
-  // Fill white background so transparent PNGs convert cleanly to JPEG
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, width, height);
   ctx.drawImage(img, 0, 0, width, height);
 
-  let quality = INITIAL_QUALITY;
+  let quality = config.initialQuality;
   let blob = await canvasToJpegBlob(canvas, quality);
 
-  // If still above 200 KB on high-detail photos, gently lower JPEG quality
-  while (blob.size > TARGET_MAX_BYTES && quality > 0.45) {
-    quality = Number((quality - 0.1).toFixed(2));
+  while (blob.size > config.targetMaxBytes && quality > 0.42) {
+    quality = Number((quality - 0.08).toFixed(2));
     blob = await canvasToJpegBlob(canvas, quality);
   }
 
@@ -96,4 +108,20 @@ export async function compressFichaImage(file: File): Promise<CompressedImageRes
     width,
     height,
   };
+}
+
+export function compressFichaImage(file: File): Promise<CompressedImageResult> {
+  return compressImageWithConfig(file, {
+    maxWidth: 1200,
+    initialQuality: 0.75,
+    targetMaxBytes: 200 * 1024,
+  });
+}
+
+export function compressSocioPhoto(file: File): Promise<CompressedImageResult> {
+  return compressImageWithConfig(file, {
+    maxWidth: 600,
+    initialQuality: 0.72,
+    targetMaxBytes: 120 * 1024,
+  });
 }

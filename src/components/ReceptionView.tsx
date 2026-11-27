@@ -5,22 +5,28 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   CreditCard,
   ExternalLink,
   FileText,
+  Info,
   Loader2,
   MessageCircle,
   RefreshCw,
   Search,
+  ShieldCheck,
   Trash2,
   Upload,
+  User,
   UserPlus,
   Users,
   X,
   XCircle,
 } from 'lucide-react';
-import { getFichaSignedUrl } from '../services/gymRepository';
+import { getFichaSignedUrl, resolveSocioPhotoUrl } from '../services/gymRepository';
+import { loadCachedSocioPhoto } from '../services/localCache';
 import { MetodoPago, Pago, Socio } from '../types/gym';
 import {
   addDaysISO,
@@ -32,9 +38,14 @@ import {
   getTodayISO,
   isSameLocalDay,
   normalizeSearchText,
+  sanitizeNombre,
   sanitizePhone,
 } from '../utils/dates';
-import { CompressedImageResult, compressFichaImage } from '../utils/imageCompression';
+import {
+  CompressedImageResult,
+  compressFichaImage,
+  compressSocioPhoto,
+} from '../utils/imageCompression';
 
 type StatusFilter = 'todos' | 'activos' | 'por_vencer' | 'vencidos';
 
@@ -54,6 +65,8 @@ interface ReceptionViewProps {
     metodo: MetodoPago;
     fichaBlob?: Blob | null;
     fichaDataUrl?: string | null;
+    fotoBlob?: Blob | null;
+    fotoDataUrl?: string | null;
   }) => Promise<void>;
   onRenewSocio: (input: {
     socio: Socio;
@@ -65,9 +78,56 @@ interface ReceptionViewProps {
     fichaBlob: Blob;
     fichaDataUrl?: string;
   }) => Promise<Socio>;
+  onUploadPhoto: (input: {
+    socio: Socio;
+    fotoBlob: Blob;
+    fotoDataUrl: string;
+  }) => Promise<Socio>;
 }
 
 const PAGE_SIZE = 40;
+
+const SocioMiniAvatar: React.FC<{
+  socio: Socio;
+  onClick?: () => void;
+}> = ({ socio, onClick }) => {
+  const cached = loadCachedSocioPhoto(socio.id, socio.qr_token);
+  const src =
+    cached ||
+    (socio.foto_url && socio.foto_url.startsWith('data:image/')
+      ? socio.foto_url
+      : null);
+
+  const initials = socio.nombre
+    .split(' ')
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || '')
+    .join('');
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={socio.foto_url ? 'Ver o cambiar foto del socio' : 'Subir foto del socio'}
+      aria-label={socio.foto_url ? `Ver foto de ${socio.nombre}` : `Subir foto de ${socio.nombre}`}
+      className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-zinc-700 bg-zinc-950 text-xs font-semibold text-zinc-300 transition-colors hover:border-emerald-500/60"
+    >
+      {src ? (
+        <img
+          src={src}
+          alt={socio.nombre}
+          referrerPolicy="no-referrer"
+          className="h-full w-full object-cover"
+        />
+      ) : socio.foto_url ? (
+        <User className="h-4 w-4 text-emerald-400" />
+      ) : (
+        <span>{initials || <User className="h-4 w-4" />}</span>
+      )}
+    </button>
+  );
+};
 
 export const ReceptionView: React.FC<ReceptionViewProps> = ({
   socios,
@@ -79,17 +139,21 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   onCreateSocio,
   onRenewSocio,
   onUploadFicha,
+  onUploadPhoto,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const deferredQuery = useDeferredValue(searchQuery);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('todos');
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+  const [showCajaMovements, setShowCajaMovements] = useState(false);
 
   // New Member Form State
   const [newNombre, setNewNombre] = useState('');
   const [newTelefono, setNewTelefono] = useState('54911');
   const [newMonto, setNewMonto] = useState('31000');
   const [newMetodo, setNewMetodo] = useState<MetodoPago>('Efectivo');
+  const [newFoto, setNewFoto] = useState<CompressedImageResult | null>(null);
+  const [newFotoCompressing, setNewFotoCompressing] = useState(false);
   const [newFicha, setNewFicha] = useState<CompressedImageResult | null>(null);
   const [newFichaCompressing, setNewFichaCompressing] = useState(false);
   const [newSubmitting, setNewSubmitting] = useState(false);
@@ -102,7 +166,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const [renewSubmitting, setRenewSubmitting] = useState(false);
   const [renewError, setRenewError] = useState<string | null>(null);
 
-  // Ficha Upload / Viewer State
+  // Row Ficha Upload / Viewer State
   const rowFichaInputRef = useRef<HTMLInputElement | null>(null);
   const [rowFichaTarget, setRowFichaTarget] = useState<Socio | null>(null);
   const [uploadingFichaId, setUploadingFichaId] = useState<string | null>(null);
@@ -112,12 +176,30 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     loading: boolean;
     error: string | null;
   } | null>(null);
+
+  // Row Member Photo Upload / Viewer State
+  const rowFotoInputRef = useRef<HTMLInputElement | null>(null);
+  const [rowFotoTarget, setRowFotoTarget] = useState<Socio | null>(null);
+  const [uploadingFotoId, setUploadingFotoId] = useState<string | null>(null);
+  const [fotoViewer, setFotoViewer] = useState<{
+    socio: Socio;
+    url: string | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+
   const [actionToast, setActionToast] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const today = getTodayISO();
 
-  const summary = useMemo(() => {
+  const socioNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of socios) map.set(s.id, s.nombre);
+    return map;
+  }, [socios]);
+
+  const { summary, pagosHoy } = useMemo(() => {
     let activos = 0;
     let porVencer = 0;
     let vencidos = 0;
@@ -131,11 +213,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
     let efectivoHoy = 0;
     let transferenciaHoy = 0;
-    let pagosHoyCount = 0;
+    const todayList: Pago[] = [];
 
     for (const p of pagos) {
       if (isSameLocalDay(p.fecha_pago, today)) {
-        pagosHoyCount++;
+        todayList.push(p);
         if (p.metodo === 'Efectivo') {
           efectivoHoy += Number(p.monto);
         } else {
@@ -145,13 +227,16 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     }
 
     return {
-      activos,
-      porVencer,
-      vencidos,
-      totalCajaHoy: efectivoHoy + transferenciaHoy,
-      efectivoHoy,
-      transferenciaHoy,
-      pagosHoyCount,
+      summary: {
+        activos,
+        porVencer,
+        vencidos,
+        totalCajaHoy: efectivoHoy + transferenciaHoy,
+        efectivoHoy,
+        transferenciaHoy,
+        pagosHoyCount: todayList.length,
+      },
+      pagosHoy: todayList,
     };
   }, [socios, pagos, today]);
 
@@ -183,7 +268,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     setActionToast(msg);
     window.setTimeout(() => {
       setActionToast((prev) => (prev === msg ? null : prev));
-    }, 3000);
+    }, 3200);
   };
 
   const handleFilterChange = (next: StatusFilter) => {
@@ -196,8 +281,25 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     setVisibleLimit(PAGE_SIZE);
   };
 
+  const handleNewFotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setNewError(null);
+    setNewFotoCompressing(true);
+    try {
+      const compressed = await compressSocioPhoto(file);
+      setNewFoto(compressed);
+    } catch (err) {
+      setNewError(err instanceof Error ? err.message : 'No se pudo procesar la foto del socio.');
+    } finally {
+      setNewFotoCompressing(false);
+    }
+  };
+
   const handleNewFichaChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setNewError(null);
     setNewFichaCompressing(true);
@@ -205,14 +307,14 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       const compressed = await compressFichaImage(file);
       setNewFicha(compressed);
     } catch (err) {
-      setNewError(err instanceof Error ? err.message : 'No se pudo procesar la foto.');
+      setNewError(err instanceof Error ? err.message : 'No se pudo procesar la foto de la ficha.');
     } finally {
       setNewFichaCompressing(false);
-      e.target.value = '';
     }
   };
 
   const handleCloseNew = () => {
+    setNewFoto(null);
     setNewFicha(null);
     setNewError(null);
     onCloseNewModal();
@@ -221,36 +323,40 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setNewError(null);
+    const cleanNombre = sanitizeNombre(newNombre);
     const cleanPhone = sanitizePhone(newTelefono);
     const montoNum = Number(newMonto);
 
-    if (newNombre.trim().length < 2) {
-      setNewError('Ingresá el nombre completo del socio.');
+    if (cleanNombre.length < 2) {
+      setNewError('Ingresá el nombre completo del socio (mínimo 2 caracteres).');
       return;
     }
-    if (cleanPhone.length < 10) {
-      setNewError('Ingresá un teléfono válido con código de país (ej. 5491155443322).');
+    if (cleanPhone.length < 10 || cleanPhone.length > 15) {
+      setNewError('Ingresá un teléfono válido entre 10 y 15 dígitos (ej. 5491155443322).');
       return;
     }
-    if (!Number.isFinite(montoNum) || montoNum < 0) {
-      setNewError('Ingresá un monto válido mayor o igual a 0.');
+    if (!Number.isFinite(montoNum) || montoNum < 0 || montoNum > 10_000_000) {
+      setNewError('Ingresá un monto válido entre 0 y 10.000.000.');
       return;
     }
 
     setNewSubmitting(true);
     try {
       await onCreateSocio({
-        nombre: newNombre.trim(),
+        nombre: cleanNombre,
         telefono: cleanPhone,
         monto: montoNum,
         metodo: newMetodo,
         fichaBlob: newFicha?.blob || null,
         fichaDataUrl: newFicha?.dataUrl || null,
+        fotoBlob: newFoto?.blob || null,
+        fotoDataUrl: newFoto?.dataUrl || null,
       });
       setNewNombre('');
       setNewTelefono('54911');
       setNewMonto('31000');
       setNewMetodo('Efectivo');
+      setNewFoto(null);
       setNewFicha(null);
       onCloseNewModal();
     } catch (err) {
@@ -273,8 +379,8 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     setRenewError(null);
 
     const montoNum = Number(renewMonto);
-    if (!Number.isFinite(montoNum) || montoNum < 0) {
-      setRenewError('Ingresá un monto válido mayor o igual a 0.');
+    if (!Number.isFinite(montoNum) || montoNum < 0 || montoNum > 10_000_000) {
+      setRenewError('Ingresá un monto válido entre 0 y 10.000.000.');
       return;
     }
 
@@ -382,6 +488,72 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     }
   };
 
+  const triggerFotoUploadFor = (socio: Socio) => {
+    setRowFotoTarget(socio);
+    rowFotoInputRef.current?.click();
+  };
+
+  const handleRowFotoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const target = rowFotoTarget;
+    e.target.value = '';
+    if (!file || !target) return;
+
+    setUploadingFotoId(target.id);
+    try {
+      const compressed = await compressSocioPhoto(file);
+      const updated = await onUploadPhoto({
+        socio: target,
+        fotoBlob: compressed.blob,
+        fotoDataUrl: compressed.dataUrl,
+      });
+      showToastMessage(`Foto de identidad guardada (${compressed.sizeKB} KB)`);
+
+      if (fotoViewer && fotoViewer.socio.id === updated.id) {
+        setFotoViewer({
+          socio: updated,
+          url: compressed.dataUrl,
+          loading: false,
+          error: null,
+        });
+      }
+    } catch (err) {
+      showToastMessage(err instanceof Error ? err.message : 'Error al procesar la foto.');
+    } finally {
+      setUploadingFotoId(null);
+      setRowFotoTarget(null);
+    }
+  };
+
+  const handlePhotoBadgeClick = async (socio: Socio) => {
+    if (!socio.foto_url && !loadCachedSocioPhoto(socio.id, socio.qr_token)) {
+      triggerFotoUploadFor(socio);
+      return;
+    }
+    setFotoViewer({
+      socio,
+      url: null,
+      loading: true,
+      error: null,
+    });
+    try {
+      const url = await resolveSocioPhotoUrl(socio);
+      setFotoViewer({
+        socio,
+        url,
+        loading: false,
+        error: url ? null : 'No se encontró la foto en el servidor ni en caché local.',
+      });
+    } catch {
+      setFotoViewer({
+        socio,
+        url: null,
+        loading: false,
+        error: 'No se pudo cargar la foto del socio.',
+      });
+    }
+  };
+
   const renewPreviewDate = renewTarget
     ? addDaysISO(
         renewTarget.fecha_vencimiento >= today ? renewTarget.fecha_vencimiento : today,
@@ -391,13 +563,22 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Shared hidden file input for uploading/replacing member medical waiver photos */}
+      {/* Shared hidden file inputs */}
       <input
         ref={rowFichaInputRef}
         type="file"
         accept="image/*"
         capture="environment"
         onChange={handleRowFichaFileChange}
+        className="hidden"
+        aria-hidden="true"
+      />
+      <input
+        ref={rowFotoInputRef}
+        type="file"
+        accept="image/*"
+        capture="user"
+        onChange={handleRowFotoFileChange}
         className="hidden"
         aria-hidden="true"
       />
@@ -462,13 +643,87 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               {summary.pagosHoyCount} {summary.pagosHoyCount === 1 ? 'cobro' : 'cobros'}
             </span>
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-300 tabular-nums">
-            <span>Efectivo: <strong className="font-mono text-zinc-100">{formatARS(summary.efectivoHoy)}</strong></span>
-            <span aria-hidden="true" className="text-zinc-600">·</span>
-            <span>Transferencia: <strong className="font-mono text-zinc-100">{formatARS(summary.transferenciaHoy)}</strong></span>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-300 tabular-nums">
+              <span>Efectivo: <strong className="font-mono text-zinc-100">{formatARS(summary.efectivoHoy)}</strong></span>
+              <span aria-hidden="true" className="text-zinc-600">·</span>
+              <span>Transferencia: <strong className="font-mono text-zinc-100">{formatARS(summary.transferenciaHoy)}</strong></span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowCajaMovements((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:underline"
+            >
+              <span>{showCajaMovements ? 'Ocultar detalle' : 'Ver detalle'}</span>
+              {showCajaMovements ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
           </div>
         </div>
       </section>
+
+      {/* Read-only Immutable Cash Register Ledger */}
+      {showCajaMovements && (
+        <section
+          aria-label="Movimientos de caja de hoy"
+          className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-emerald-400" />
+              <h2 className="font-display text-xl font-bold text-zinc-100">
+                Historial de Cobros de Hoy (Solo lectura)
+              </h2>
+            </div>
+            <span className="font-mono text-xs text-zinc-400 tabular-nums">
+              {pagosHoy.length} movimientos
+            </span>
+          </div>
+
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs text-zinc-400">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <span>
+              Por seguridad contable, los pagos históricos no se editan ni eliminan. Si cargaste un cobro erróneo, registrá un ajuste o nota aparte sin borrar el historial.
+            </span>
+          </div>
+
+          {pagosHoy.length === 0 ? (
+            <p className="py-6 text-center text-xs text-zinc-500">
+              Aún no se registraron pagos en la jornada de hoy.
+            </p>
+          ) : (
+            <div className="mt-3 divide-y divide-zinc-800/70 text-xs">
+              {pagosHoy.map((p) => {
+                const timeStr = new Date(p.fecha_pago).toLocaleTimeString('es-AR', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  hour12: false,
+                });
+                return (
+                  <div key={p.id} className="flex items-center justify-between gap-3 py-2.5">
+                    <div className="min-w-0">
+                      <span className="font-semibold text-zinc-100">
+                        {socioNameMap.get(p.socio_id) || 'Socio'}
+                      </span>
+                      <span className="mx-2 text-zinc-600">·</span>
+                      <span className="text-zinc-400">{p.metodo}</span>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
+                      <span className="text-zinc-500">{timeStr}</span>
+                      <span className="font-semibold text-emerald-400">
+                        {formatARS(Number(p.monto))}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Search + Segmented Filters + Mobile CTA */}
       <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5">
@@ -583,15 +838,27 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                   {visibleSocios.map((socio) => {
                     const status = getSocioStatus(socio.fecha_vencimiento);
                     const isUploadingFicha = uploadingFichaId === socio.id;
+                    const isUploadingFoto = uploadingFotoId === socio.id;
                     const isCopied = copiedId === socio.id;
+                    const hasPhoto = Boolean(
+                      socio.foto_url || loadCachedSocioPhoto(socio.id, socio.qr_token)
+                    );
 
                     return (
                       <tr
                         key={socio.id}
                         className="transition-colors hover:bg-zinc-950/60"
                       >
-                        <td className="py-3 pr-4 font-semibold text-zinc-100">
-                          {socio.nombre}
+                        <td className="py-3 pr-4">
+                          <div className="flex items-center gap-3">
+                            <SocioMiniAvatar
+                              socio={socio}
+                              onClick={() => handlePhotoBadgeClick(socio)}
+                            />
+                            <span className="font-semibold text-zinc-100">
+                              {socio.nombre}
+                            </span>
+                          </div>
                         </td>
                         <td className="px-3 py-3 font-mono text-xs text-zinc-300 tabular-nums">
                           {socio.telefono}
@@ -640,7 +907,6 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                               <span>Enviar QR</span>
                             </a>
 
-                            {/* Abrir / Copiar Carnet */}
                             <div className="inline-flex items-center rounded-lg border border-zinc-700 bg-zinc-950 shrink-0">
                               <a
                                 href={`/carnet/${socio.qr_token}`}
@@ -673,7 +939,29 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                               </button>
                             </div>
 
-                            {/* Ver Ficha / Subir Ficha */}
+                            <button
+                              type="button"
+                              disabled={isUploadingFoto}
+                              onClick={() =>
+                                hasPhoto
+                                  ? handlePhotoBadgeClick(socio)
+                                  : triggerFotoUploadFor(socio)
+                              }
+                              title={hasPhoto ? 'Ver / Cambiar foto del socio' : 'Cargar foto del socio'}
+                              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                                hasPhoto
+                                  ? 'border-zinc-700 bg-zinc-950 text-emerald-300 hover:border-emerald-500/50'
+                                  : 'border-dashed border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200'
+                              }`}
+                            >
+                              {isUploadingFoto ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Camera className="h-3.5 w-3.5" />
+                              )}
+                              <span>{isUploadingFoto ? 'Subiendo...' : hasPhoto ? 'Foto' : 'Subir Foto'}</span>
+                            </button>
+
                             {socio.ficha_url ? (
                               <button
                                 type="button"
@@ -714,43 +1002,79 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               {visibleSocios.map((socio) => {
                 const status = getSocioStatus(socio.fecha_vencimiento);
                 const isUploadingFicha = uploadingFichaId === socio.id;
+                const isUploadingFoto = uploadingFotoId === socio.id;
                 const isCopied = copiedId === socio.id;
+                const hasPhoto = Boolean(
+                  socio.foto_url || loadCachedSocioPhoto(socio.id, socio.qr_token)
+                );
 
                 return (
                   <div key={socio.id} className="py-4">
                     <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <h3 className="truncate text-base font-semibold text-zinc-100">
-                          {socio.nombre}
-                        </h3>
-                        <p className="mt-0.5 font-mono text-xs text-zinc-400 tabular-nums">
-                          {socio.telefono} · Vence {formatDateAR(socio.fecha_vencimiento)}
-                        </p>
+                      <div className="flex min-w-0 items-center gap-3">
+                        <SocioMiniAvatar
+                          socio={socio}
+                          onClick={() => handlePhotoBadgeClick(socio)}
+                        />
+                        <div className="min-w-0">
+                          <h3 className="truncate text-base font-semibold text-zinc-100">
+                            {socio.nombre}
+                          </h3>
+                          <p className="mt-0.5 font-mono text-xs text-zinc-400 tabular-nums">
+                            {socio.telefono} · Vence {formatDateAR(socio.fecha_vencimiento)}
+                          </p>
+                        </div>
                       </div>
-                      {socio.ficha_url ? (
+
+                      <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleViewFicha(socio)}
-                          className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-xs font-medium text-emerald-300"
+                          disabled={isUploadingFoto}
+                          onClick={() =>
+                            hasPhoto
+                              ? handlePhotoBadgeClick(socio)
+                              : triggerFotoUploadFor(socio)
+                          }
+                          aria-label={hasPhoto ? 'Ver foto del socio' : 'Subir foto del socio'}
+                          className={`inline-flex min-h-[40px] items-center gap-1 rounded-lg border px-2.5 text-xs font-medium ${
+                            hasPhoto
+                              ? 'border-zinc-700 bg-zinc-950 text-emerald-300'
+                              : 'border-dashed border-zinc-700 bg-zinc-950 text-zinc-400'
+                          }`}
                         >
-                          <FileText className="h-4 w-4" />
-                          <span>Ver Ficha</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={isUploadingFicha}
-                          onClick={() => triggerFichaUploadFor(socio)}
-                          className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-3 text-xs font-medium text-zinc-400"
-                        >
-                          {isUploadingFicha ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
+                          {isUploadingFoto ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
                           ) : (
-                            <Camera className="h-4 w-4" />
+                            <Camera className="h-3.5 w-3.5" />
                           )}
-                          <span>{isUploadingFicha ? 'Subiendo...' : 'Ficha'}</span>
+                          <span>Foto</span>
                         </button>
-                      )}
+
+                        {socio.ficha_url ? (
+                          <button
+                            type="button"
+                            onClick={() => handleViewFicha(socio)}
+                            className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs font-medium text-emerald-300"
+                          >
+                            <FileText className="h-3.5 w-3.5" />
+                            <span>Ficha</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isUploadingFicha}
+                            onClick={() => triggerFichaUploadFor(socio)}
+                            className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-2.5 text-xs font-medium text-zinc-400"
+                          >
+                            {isUploadingFicha ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Upload className="h-3.5 w-3.5" />
+                            )}
+                            <span>Ficha</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <div className="mt-2">
@@ -874,6 +1198,8 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                   id="new-nombre"
                   type="text"
                   required
+                  minLength={2}
+                  maxLength={100}
                   autoFocus
                   value={newNombre}
                   onChange={(e) => setNewNombre(e.target.value)}
@@ -890,6 +1216,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                   id="new-telefono"
                   type="tel"
                   required
+                  maxLength={20}
                   value={newTelefono}
                   onChange={(e) => setNewTelefono(e.target.value)}
                   placeholder="5491155443322"
@@ -954,6 +1281,66 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 </div>
               </div>
 
+              {/* Optional Member Identity Photo */}
+              <div>
+                <label htmlFor="new-foto" className="block text-xs font-medium text-zinc-300">
+                  Foto del Socio (opcional · control en Tótem)
+                </label>
+
+                {newFoto ? (
+                  <div className="mt-1.5 flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <img
+                        src={newFoto.dataUrl}
+                        alt="Vista previa foto del socio"
+                        className="h-12 w-12 shrink-0 rounded-full object-cover border border-emerald-500/50"
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-emerald-400">
+                          Foto lista ({newFoto.sizeKB} KB)
+                        </p>
+                        <p className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                          {newFoto.width}×{newFoto.height}px · JPEG
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setNewFoto(null)}
+                      aria-label="Quitar foto del socio"
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ) : (
+                  <label
+                    htmlFor="new-foto"
+                    className="mt-1.5 flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-3 py-2.5 text-xs font-medium text-zinc-300 transition-colors hover:border-emerald-500/60 hover:text-emerald-300"
+                  >
+                    {newFotoCompressing ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                        <span>Comprimiendo foto...</span>
+                      </>
+                    ) : (
+                      <>
+                        <User className="h-4 w-4 text-zinc-400" />
+                        <span>Tomar selfie o elegir foto del socio</span>
+                      </>
+                    )}
+                    <input
+                      id="new-foto"
+                      type="file"
+                      accept="image/*"
+                      capture="user"
+                      onChange={handleNewFotoChange}
+                      className="sr-only"
+                    />
+                  </label>
+                )}
+              </div>
+
               {/* Optional Medical Waiver Photo */}
               <div>
                 <label htmlFor="new-ficha" className="block text-xs font-medium text-zinc-300">
@@ -970,7 +1357,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                       />
                       <div className="min-w-0">
                         <p className="truncate text-xs font-semibold text-emerald-400">
-                          Imagen lista ({newFicha.sizeKB} KB)
+                          Ficha lista ({newFicha.sizeKB} KB)
                         </p>
                         <p className="font-mono text-[11px] text-zinc-500 tabular-nums">
                           {newFicha.width}×{newFicha.height}px · JPEG
@@ -980,7 +1367,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setNewFicha(null)}
-                      aria-label="Quitar foto"
+                      aria-label="Quitar ficha"
                       className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
                     >
                       <Trash2 className="h-4 w-4" />
@@ -994,12 +1381,12 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                     {newFichaCompressing ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
-                        <span>Comprimiendo imagen...</span>
+                        <span>Comprimiendo ficha...</span>
                       </>
                     ) : (
                       <>
                         <Camera className="h-4 w-4 text-zinc-400" />
-                        <span>Sacar foto o elegir archivo</span>
+                        <span>Sacar foto de ficha o elegir archivo</span>
                       </>
                     )}
                     <input
@@ -1038,7 +1425,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={newSubmitting || newFichaCompressing}
+                  disabled={newSubmitting || newFichaCompressing || newFotoCompressing}
                   className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
                 >
                   {newSubmitting ? 'Guardando...' : 'Crear y Cobrar'}
@@ -1184,7 +1571,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 Ficha Médica · {fichaViewer.socio.nombre}
               </h2>
               <p className="font-mono text-xs text-zinc-400">
-                {fichaViewer.socio.ficha_url}
+                Enlace temporal de 60s · {fichaViewer.socio.ficha_url}
               </p>
             </div>
 
@@ -1201,7 +1588,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               <button
                 type="button"
                 onClick={() => setFichaViewer(null)}
-                aria-label="Cerrar visor"
+                aria-label="Cerrar visor de ficha"
                 className="flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800 hover:text-white"
               >
                 <X className="h-5 w-5" />
@@ -1231,7 +1618,77 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               <img
                 src={fichaViewer.url}
                 alt={`Ficha médica de ${fichaViewer.socio.nombre}`}
+                referrerPolicy="no-referrer"
                 className="max-h-full max-w-full rounded-xl border border-zinc-800 object-contain shadow-2xl"
+              />
+            ) : null}
+          </div>
+        </div>
+      )}
+
+      {/* Member Identity Photo Viewer Modal */}
+      {fotoViewer && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-zinc-950/95 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="foto-viewer-title"
+        >
+          <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3 sm:px-6">
+            <div className="min-w-0">
+              <h2 id="foto-viewer-title" className="truncate font-display text-xl font-bold text-zinc-100">
+                Foto de Identidad · {fotoViewer.socio.nombre}
+              </h2>
+              <p className="font-mono text-xs text-zinc-400">
+                Verificación visual en Tótem (máx. 600px)
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={uploadingFotoId === fotoViewer.socio.id}
+                onClick={() => triggerFotoUploadFor(fotoViewer.socio)}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs font-semibold text-zinc-200 hover:border-emerald-500/60 hover:text-white disabled:opacity-60"
+              >
+                <Camera className="h-4 w-4 text-emerald-400" />
+                <span>Cambiar foto</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFotoViewer(null)}
+                aria-label="Cerrar visor de foto"
+                className="flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-1 items-center justify-center overflow-auto p-4 sm:p-6">
+            {fotoViewer.loading ? (
+              <div className="flex flex-col items-center gap-3 text-zinc-400">
+                <Loader2 className="h-8 w-8 animate-spin text-emerald-400" />
+                <span className="text-sm">Cargando foto del socio...</span>
+              </div>
+            ) : fotoViewer.error ? (
+              <div className="max-w-md rounded-xl border border-red-500/40 bg-red-500/10 p-5 text-center">
+                <p className="text-sm font-medium text-red-300">{fotoViewer.error}</p>
+                <button
+                  type="button"
+                  onClick={() => triggerFotoUploadFor(fotoViewer.socio)}
+                  className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-zinc-950"
+                >
+                  <Camera className="h-4 w-4" />
+                  <span>Cargar foto ahora</span>
+                </button>
+              </div>
+            ) : fotoViewer.url ? (
+              <img
+                src={fotoViewer.url}
+                alt={`Foto de ${fotoViewer.socio.nombre}`}
+                referrerPolicy="no-referrer"
+                className="max-h-[75vh] max-w-full rounded-2xl border border-zinc-800 object-contain shadow-2xl"
               />
             ) : null}
           </div>

@@ -7,11 +7,32 @@ import {
   Pago,
   Socio,
 } from '../types/gym';
-import { addDaysISO, diffDaysFromToday, getTodayISO } from '../utils/dates';
+import {
+  addDaysISO,
+  diffDaysFromToday,
+  getTodayISO,
+  isSameLocalDay,
+  sanitizeNombre,
+  sanitizePhone,
+  sanitizeQrToken,
+} from '../utils/dates';
+import {
+  appendCachedAcceso,
+  loadCachedAccesos,
+  loadCachedFicha,
+  loadCachedSocioPhoto,
+  loadCachedSocios,
+  saveCachedAccesos,
+  saveCachedFicha,
+  saveCachedSocioPhoto,
+  saveCachedSocios,
+} from './localCache';
 import { isSupabaseConfigured, supabase } from './supabaseClient';
 
 const DEMO_SESSION_KEY = 'forza_gym_demo_session';
 const FICHAS_BUCKET = 'fichas-medicas';
+const FOTOS_BUCKET = 'fotos-socios';
+const SIGNED_URL_TTL_SECONDS = 60;
 
 // In-memory store initialized lazily for fallback mode
 let memoryStore: {
@@ -20,11 +41,22 @@ let memoryStore: {
   accesos: Acceso[];
 } | null = null;
 
-const memoryFichas = new Map<string, string>();
-
 function getMemoryStore() {
   if (!memoryStore) {
-    memoryStore = createMockGymData();
+    const cachedSocios = loadCachedSocios();
+    const cachedAccesos = loadCachedAccesos();
+    const seed = createMockGymData();
+    memoryStore = {
+      socios: cachedSocios.length > 0 ? cachedSocios : seed.socios,
+      pagos: seed.pagos,
+      accesos: cachedAccesos.length > 0 ? cachedAccesos : seed.accesos,
+    };
+    if (cachedSocios.length === 0) {
+      saveCachedSocios(memoryStore.socios);
+    }
+    if (cachedAccesos.length === 0) {
+      saveCachedAccesos(memoryStore.accesos);
+    }
   }
   return memoryStore;
 }
@@ -36,15 +68,30 @@ function generateToken(): string {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function parseStorageRef(ref: string, defaultBucket: string): { bucket: string; path: string } {
+  const colonIdx = ref.indexOf(':');
+  if (colonIdx > 0) {
+    return {
+      bucket: ref.slice(0, colonIdx),
+      path: ref.slice(colonIdx + 1),
+    };
+  }
+  return { bucket: defaultBucket, path: ref };
+}
+
 export async function getActiveSession(): Promise<AdminSession | null> {
   if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase.auth.getSession();
-    if (error || !data.session?.user) return null;
-    return {
-      userId: data.session.user.id,
-      email: data.session.user.email || 'admin@forzagym.com',
-      mode: 'supabase',
-    };
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (error || !data.session?.user) return null;
+      return {
+        userId: data.session.user.id,
+        email: data.session.user.email || 'admin@forzagym.com',
+        mode: 'supabase',
+      };
+    } catch {
+      return null;
+    }
   }
 
   try {
@@ -60,9 +107,10 @@ export async function signInAdmin(
   email: string,
   password: string
 ): Promise<{ session: AdminSession | null; error: string | null }> {
+  const cleanEmail = email.trim();
   if (isSupabaseConfigured && supabase) {
     const { data, error } = await supabase.auth.signInWithPassword({
-      email: email.trim(),
+      email: cleanEmail,
       password,
     });
     if (error || !data.user) {
@@ -74,17 +122,16 @@ export async function signInAdmin(
     return {
       session: {
         userId: data.user.id,
-        email: data.user.email || email.trim(),
+        email: data.user.email || cleanEmail,
         mode: 'supabase',
       },
       error: null,
     };
   }
 
-  // Fallback demo auth when Supabase env vars are not configured
   const demoSession: AdminSession = {
     userId: 'demo-admin',
-    email: email.trim() || 'recepcion@forzagym.local',
+    email: cleanEmail || 'recepcion@forzagym.local',
     mode: 'demo',
   };
   try {
@@ -111,32 +158,58 @@ export async function fetchGymDashboardData(): Promise<{
   socios: Socio[];
   pagos: Pago[];
   accesos: Acceso[];
+  fromCache?: boolean;
 }> {
   if (isSupabaseConfigured && supabase) {
-    const since14Days = new Date(Date.now() - 14 * 86400000).toISOString();
+    try {
+      const since14Days = new Date(Date.now() - 14 * 86400000).toISOString();
 
-    const [sociosRes, pagosRes, accesosRes] = await Promise.all([
-      supabase.from('socios').select('*').order('created_at', { ascending: false }),
-      supabase.from('pagos').select('*').gte('fecha_pago', since14Days).order('fecha_pago', { ascending: false }),
-      supabase.from('accesos').select('*').gte('fecha_acceso', since14Days).order('fecha_acceso', { ascending: false }),
-    ]);
+      const [sociosRes, pagosRes, accesosRes] = await Promise.all([
+        supabase.from('socios').select('*').order('created_at', { ascending: false }),
+        supabase.from('pagos').select('*').gte('fecha_pago', since14Days).order('fecha_pago', { ascending: false }),
+        supabase.from('accesos').select('*').gte('fecha_acceso', since14Days).order('fecha_acceso', { ascending: false }),
+      ]);
 
-    if (sociosRes.error) throw new Error(sociosRes.error.message);
-    if (pagosRes.error) throw new Error(pagosRes.error.message);
-    if (accesosRes.error) throw new Error(accesosRes.error.message);
+      if (sociosRes.error) throw new Error(sociosRes.error.message);
+      if (pagosRes.error) throw new Error(pagosRes.error.message);
+      if (accesosRes.error) throw new Error(accesosRes.error.message);
 
-    const socios = (sociosRes.data || []) as Socio[];
-    const socioMap = new Map(socios.map((s) => [s.id, s.nombre]));
-    const accesos = ((accesosRes.data || []) as Acceso[]).map((a) => ({
-      ...a,
-      socio_nombre: a.socio_id ? socioMap.get(a.socio_id) : undefined,
-    }));
+      const socios = ((sociosRes.data || []) as Socio[]).map((s) => {
+        const localFoto = loadCachedSocioPhoto(s.id, s.qr_token);
+        return {
+          ...s,
+          foto_url: s.foto_url || (localFoto ? 'local-cache' : null),
+        };
+      });
 
-    return {
-      socios,
-      pagos: (pagosRes.data || []) as Pago[],
-      accesos,
-    };
+      const socioMap = new Map(socios.map((s) => [s.id, s.nombre]));
+      const accesos = ((accesosRes.data || []) as Acceso[]).map((a) => ({
+        ...a,
+        socio_nombre: a.socio_id ? socioMap.get(a.socio_id) : undefined,
+      }));
+
+      saveCachedSocios(socios);
+      saveCachedAccesos(accesos);
+
+      return {
+        socios,
+        pagos: (pagosRes.data || []) as Pago[],
+        accesos,
+      };
+    } catch (err) {
+      // Fallback gracefully to localStorage backup cache when Supabase fails/times out
+      const cachedSocios = loadCachedSocios();
+      const cachedAccesos = loadCachedAccesos();
+      if (cachedSocios.length > 0) {
+        return {
+          socios: cachedSocios,
+          pagos: [],
+          accesos: cachedAccesos,
+          fromCache: true,
+        };
+      }
+      throw err;
+    }
   }
 
   const store = getMemoryStore();
@@ -147,6 +220,47 @@ export async function fetchGymDashboardData(): Promise<{
   };
 }
 
+async function tryUploadSocioPhotoToStorage(
+  socioId: string,
+  fotoBlob: Blob
+): Promise<string | null> {
+  if (!isSupabaseConfigured || !supabase) return null;
+
+  // 1. Primary bucket: fotos-socios
+  const primaryPath = `${socioId}.jpg`;
+  try {
+    const { error } = await supabase.storage
+      .from(FOTOS_BUCKET)
+      .upload(primaryPath, fotoBlob, {
+        contentType: 'image/jpeg',
+        upsert: true,
+      });
+    if (!error) {
+      return `${FOTOS_BUCKET}:${primaryPath}`;
+    }
+  } catch {
+    // Continue to fallback bucket
+  }
+
+  // 2. Fallback bucket: fichas-medicas/fotos/{id}.jpg
+  const fallbackPath = `fotos/${socioId}.jpg`;
+  try {
+    const { error } = await supabase.storage
+      .from(FICHAS_BUCKET)
+      .upload(fallbackPath, fotoBlob, {
+        contentType: 'image/jpeg',
+        upsert: true,
+      });
+    if (!error) {
+      return `${FICHAS_BUCKET}:${fallbackPath}`;
+    }
+  } catch {
+    // Non-blocking: local cache handles photo persistence
+  }
+
+  return null;
+}
+
 export async function createSocioWithPayment(input: {
   nombre: string;
   telefono: string;
@@ -154,7 +268,21 @@ export async function createSocioWithPayment(input: {
   metodo: MetodoPago;
   fichaBlob?: Blob | null;
   fichaDataUrl?: string | null;
+  fotoBlob?: Blob | null;
+  fotoDataUrl?: string | null;
 }): Promise<{ socio: Socio; pago: Pago }> {
+  const cleanNombre = sanitizeNombre(input.nombre);
+  const cleanTelefono = sanitizePhone(input.telefono);
+  if (cleanNombre.length < 2) {
+    throw new Error('El nombre debe tener al menos 2 caracteres.');
+  }
+  if (cleanTelefono.length < 10 || cleanTelefono.length > 15) {
+    throw new Error('El teléfono debe tener entre 10 y 15 dígitos.');
+  }
+  if (!Number.isFinite(input.monto) || input.monto < 0 || input.monto > 10_000_000) {
+    throw new Error('El monto ingresado está fuera de rango.');
+  }
+
   const today = getTodayISO();
   const fechaVencimiento = addDaysISO(today, 30);
   const qrToken = generateToken();
@@ -164,8 +292,8 @@ export async function createSocioWithPayment(input: {
     const { data: socioData, error: socioError } = await supabase
       .from('socios')
       .insert({
-        nombre: input.nombre.trim(),
-        telefono: input.telefono.trim(),
+        nombre: cleanNombre,
+        telefono: cleanTelefono,
         fecha_vencimiento: fechaVencimiento,
         qr_token: qrToken,
       })
@@ -178,31 +306,63 @@ export async function createSocioWithPayment(input: {
 
     let createdSocio = socioData as Socio;
 
+    // Upload member identity photo without blocking registration if Storage/DB column fails
+    if (input.fotoDataUrl) {
+      saveCachedSocioPhoto(createdSocio.id, createdSocio.qr_token, input.fotoDataUrl);
+    }
+    if (input.fotoBlob) {
+      const storageRef = await tryUploadSocioPhotoToStorage(createdSocio.id, input.fotoBlob);
+      if (storageRef) {
+        try {
+          const { data: updatedPhotoSocio } = await supabase
+            .from('socios')
+            .update({ foto_url: storageRef })
+            .eq('id', createdSocio.id)
+            .select()
+            .single();
+          if (updatedPhotoSocio) {
+            createdSocio = updatedPhotoSocio as Socio;
+          } else {
+            createdSocio = { ...createdSocio, foto_url: storageRef };
+          }
+        } catch {
+          createdSocio = { ...createdSocio, foto_url: 'local-cache' };
+        }
+      } else if (input.fotoDataUrl) {
+        createdSocio = { ...createdSocio, foto_url: 'local-cache' };
+      }
+    }
+
+    // Optional medical waiver photo
     if (input.fichaBlob) {
       const storagePath = `${createdSocio.id}.jpg`;
-      const { error: uploadError } = await supabase.storage
-        .from(FICHAS_BUCKET)
-        .upload(storagePath, input.fichaBlob, {
-          contentType: 'image/jpeg',
-          upsert: true,
-        });
-
-      if (uploadError) {
-        throw new Error(`Socio creado, pero falló la subida de ficha: ${uploadError.message}`);
+      if (input.fichaDataUrl) {
+        saveCachedFicha(storagePath, input.fichaDataUrl);
       }
+      try {
+        const { error: uploadError } = await supabase.storage
+          .from(FICHAS_BUCKET)
+          .upload(storagePath, input.fichaBlob, {
+            contentType: 'image/jpeg',
+            upsert: true,
+          });
 
-      const { data: updatedData, error: updateError } = await supabase
-        .from('socios')
-        .update({ ficha_url: storagePath })
-        .eq('id', createdSocio.id)
-        .select()
-        .single();
-
-      if (updateError) {
-        throw new Error(`Ficha subida, pero no se guardó ficha_url: ${updateError.message}`);
-      }
-      if (updatedData) {
-        createdSocio = updatedData as Socio;
+        if (!uploadError) {
+          const { data: updatedData } = await supabase
+            .from('socios')
+            .update({ ficha_url: storagePath })
+            .eq('id', createdSocio.id)
+            .select()
+            .single();
+          if (updatedData) {
+            createdSocio = {
+              ...(updatedData as Socio),
+              foto_url: (updatedData as Socio).foto_url || createdSocio.foto_url || null,
+            };
+          }
+        }
+      } catch {
+        // Fallback cache preserved
       }
     }
 
@@ -221,6 +381,9 @@ export async function createSocioWithPayment(input: {
       throw new Error(pagoError?.message || 'Socio creado, pero falló el registro de pago');
     }
 
+    const nextCache = [createdSocio, ...loadCachedSocios().filter((s) => s.id !== createdSocio.id)];
+    saveCachedSocios(nextCache);
+
     return {
       socio: createdSocio,
       pago: pagoData as Pago,
@@ -230,19 +393,26 @@ export async function createSocioWithPayment(input: {
   const store = getMemoryStore();
   const socioId = `socio-${generateToken()}`;
   let fichaUrl: string | null = null;
+  let fotoUrl: string | null = null;
 
   if (input.fichaDataUrl) {
     fichaUrl = `${socioId}.jpg`;
-    memoryFichas.set(fichaUrl, input.fichaDataUrl);
+    saveCachedFicha(fichaUrl, input.fichaDataUrl);
+  }
+
+  if (input.fotoDataUrl) {
+    fotoUrl = 'local-cache';
+    saveCachedSocioPhoto(socioId, qrToken, input.fotoDataUrl);
   }
 
   const socio: Socio = {
     id: socioId,
-    nombre: input.nombre.trim(),
-    telefono: input.telefono.trim(),
+    nombre: cleanNombre,
+    telefono: cleanTelefono,
     fecha_vencimiento: fechaVencimiento,
     qr_token: qrToken,
     ficha_url: fichaUrl,
+    foto_url: fotoUrl,
     created_at: nowISO,
   };
   const pago: Pago = {
@@ -255,8 +425,92 @@ export async function createSocioWithPayment(input: {
 
   store.socios = [socio, ...store.socios];
   store.pagos = [pago, ...store.pagos];
+  saveCachedSocios(store.socios);
 
   return { socio, pago };
+}
+
+export async function uploadSocioPhoto(input: {
+  socio: Socio;
+  fotoBlob: Blob;
+  fotoDataUrl: string;
+}): Promise<Socio> {
+  // Always persist in localStorage + memory immediately so it never blocks
+  saveCachedSocioPhoto(input.socio.id, input.socio.qr_token, input.fotoDataUrl);
+
+  if (isSupabaseConfigured && supabase) {
+    const storageRef = await tryUploadSocioPhotoToStorage(input.socio.id, input.fotoBlob);
+    if (storageRef) {
+      try {
+        const { data: updatedData } = await supabase
+          .from('socios')
+          .update({ foto_url: storageRef })
+          .eq('id', input.socio.id)
+          .select()
+          .single();
+
+        if (updatedData) {
+          const res = updatedData as Socio;
+          saveCachedSocios(
+            loadCachedSocios().map((s) => (s.id === res.id ? res : s))
+          );
+          return res;
+        }
+      } catch {
+        // Fallback to local-cache ref below
+      }
+    }
+
+    const fallbackSocio: Socio = {
+      ...input.socio,
+      foto_url: storageRef || 'local-cache',
+    };
+    saveCachedSocios(
+      loadCachedSocios().map((s) => (s.id === fallbackSocio.id ? fallbackSocio : s))
+    );
+    return fallbackSocio;
+  }
+
+  const store = getMemoryStore();
+  const updatedSocio: Socio = {
+    ...input.socio,
+    foto_url: 'local-cache',
+  };
+  store.socios = store.socios.map((s) => (s.id === updatedSocio.id ? updatedSocio : s));
+  saveCachedSocios(store.socios);
+  return updatedSocio;
+}
+
+export async function resolveSocioPhotoUrl(socio: Socio | null): Promise<string | null> {
+  if (!socio) return null;
+
+  // Check instant local cache by id or qr_token first
+  const cached = loadCachedSocioPhoto(socio.id, socio.qr_token);
+
+  if (
+    isSupabaseConfigured &&
+    supabase &&
+    socio.foto_url &&
+    socio.foto_url !== 'local-cache'
+  ) {
+    if (socio.foto_url.startsWith('data:image/')) {
+      return socio.foto_url;
+    }
+    try {
+      const { bucket, path } = parseStorageRef(socio.foto_url, FOTOS_BUCKET);
+      const { data, error } = await supabase.storage
+        .from(bucket)
+        .createSignedUrl(path, SIGNED_URL_TTL_SECONDS);
+
+      if (!error && data?.signedUrl) {
+        return data.signedUrl;
+      }
+    } catch {
+      // Fallback to cached photo below
+    }
+  }
+
+  return cached;
 }
 
 export async function uploadSocioFicha(input: {
@@ -265,6 +519,10 @@ export async function uploadSocioFicha(input: {
   fichaDataUrl?: string;
 }): Promise<Socio> {
   const storagePath = `${input.socio.id}.jpg`;
+
+  if (input.fichaDataUrl) {
+    saveCachedFicha(storagePath, input.fichaDataUrl);
+  }
 
   if (isSupabaseConfigured && supabase) {
     const { error: uploadError } = await supabase.storage
@@ -289,38 +547,42 @@ export async function uploadSocioFicha(input: {
       throw new Error(updateError?.message || 'No se pudo actualizar la ficha del socio.');
     }
 
-    return updatedData as Socio;
+    const res = updatedData as Socio;
+    saveCachedSocios(loadCachedSocios().map((s) => (s.id === res.id ? res : s)));
+    return res;
   }
 
-  if (input.fichaDataUrl) {
-    memoryFichas.set(storagePath, input.fichaDataUrl);
-  }
   const store = getMemoryStore();
   const updatedSocio: Socio = {
     ...input.socio,
     ficha_url: storagePath,
   };
   store.socios = store.socios.map((s) => (s.id === updatedSocio.id ? updatedSocio : s));
+  saveCachedSocios(store.socios);
   return updatedSocio;
 }
 
 export async function getFichaSignedUrl(fichaPath: string): Promise<string> {
   if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase.storage
-      .from(FICHAS_BUCKET)
-      .createSignedUrl(fichaPath, 300);
+    try {
+      const { bucket, path } = parseStorageRef(fichaPath, FICHAS_BUCKET);
+      const { data, error } = await supabase.storage
+        .from(bucket)
+        .createSignedUrl(path, SIGNED_URL_TTL_SECONDS);
 
-    if (error || !data?.signedUrl) {
-      throw new Error(error?.message || 'No se pudo generar el enlace temporal de la ficha.');
+      if (!error && data?.signedUrl) {
+        return data.signedUrl;
+      }
+    } catch {
+      // Fall through to local cache
     }
-    return data.signedUrl;
   }
 
-  const cached = memoryFichas.get(fichaPath);
-  if (!cached) {
-    throw new Error('No se encontró la imagen de la ficha en la sesión local.');
+  const cached = loadCachedFicha(fichaPath);
+  if (cached) {
+    return cached;
   }
-  return cached;
+  throw new Error('No se pudo obtener la imagen de la ficha médica.');
 }
 
 export async function renewSocioMembership(input: {
@@ -328,6 +590,10 @@ export async function renewSocioMembership(input: {
   monto: number;
   metodo: MetodoPago;
 }): Promise<{ socio: Socio; pago: Pago }> {
+  if (!Number.isFinite(input.monto) || input.monto < 0 || input.monto > 10_000_000) {
+    throw new Error('El monto de renovación está fuera de rango.');
+  }
+
   const today = getTodayISO();
   const baseDate =
     input.socio.fecha_vencimiento >= today ? input.socio.fecha_vencimiento : today;
@@ -361,8 +627,14 @@ export async function renewSocioMembership(input: {
       throw new Error(pagoError?.message || 'Vencimiento actualizado, pero falló el pago');
     }
 
+    const updated = {
+      ...(socioData as Socio),
+      foto_url: (socioData as Socio).foto_url || input.socio.foto_url || null,
+    };
+    saveCachedSocios(loadCachedSocios().map((s) => (s.id === updated.id ? updated : s)));
+
     return {
-      socio: socioData as Socio,
+      socio: updated,
       pago: pagoData as Pago,
     };
   }
@@ -373,6 +645,7 @@ export async function renewSocioMembership(input: {
     fecha_vencimiento: newFechaVencimiento,
   };
   store.socios = store.socios.map((s) => (s.id === updatedSocio.id ? updatedSocio : s));
+  saveCachedSocios(store.socios);
 
   const pago: Pago = {
     id: `pago-${generateToken()}`,
@@ -386,32 +659,59 @@ export async function renewSocioMembership(input: {
   return { socio: updatedSocio, pago };
 }
 
-export async function verifyAndLogAccess(
-  rawToken: string,
-  knownSocios: Socio[]
-): Promise<{
+export interface TotemCheckOutcome {
+  kind: 'granted' | 'denied' | 'rescan_warning' | 'invalid_token';
   permitido: boolean;
   socio: Socio | null;
+  photoUrl: string | null;
   dias: number;
   motivo: string;
-  acceso: Acceso;
-}> {
-  const cleanToken = rawToken.trim();
+  previousEntryTime?: string;
+  previousEntriesToday?: number;
+  acceso?: Acceso;
+}
+
+export async function evaluateTotemScan(
+  rawToken: string,
+  knownSocios: Socio[],
+  knownAccesos: Acceso[]
+): Promise<TotemCheckOutcome> {
+  const cleanToken = sanitizeQrToken(rawToken);
+  if (!cleanToken) {
+    return {
+      kind: 'invalid_token',
+      permitido: false,
+      socio: null,
+      photoUrl: null,
+      dias: 0,
+      motivo: 'Código QR inválido o vacío',
+    };
+  }
+
   const today = getTodayISO();
   const nowISO = new Date().toISOString();
 
+  // 1. Resolve member from active state, then localStorage backup cache, then Supabase
   let matchedSocio: Socio | null =
     knownSocios.find((s) => s.qr_token === cleanToken) || null;
 
-  // In Supabase mode, double-check directly in DB in case member was just added on another station
-  if (!matchedSocio && isSupabaseConfigured && supabase && cleanToken) {
-    const { data } = await supabase
-      .from('socios')
-      .select('*')
-      .eq('qr_token', cleanToken)
-      .maybeSingle();
-    if (data) {
-      matchedSocio = data as Socio;
+  if (!matchedSocio) {
+    const cached = loadCachedSocios();
+    matchedSocio = cached.find((s) => s.qr_token === cleanToken) || null;
+  }
+
+  if (!matchedSocio && isSupabaseConfigured && supabase) {
+    try {
+      const { data } = await supabase
+        .from('socios')
+        .select('*')
+        .eq('qr_token', cleanToken)
+        .maybeSingle();
+      if (data) {
+        matchedSocio = data as Socio;
+      }
+    } catch {
+      // Offline / network error gracefully stays on local backup
     }
   }
 
@@ -420,53 +720,166 @@ export async function verifyAndLogAccess(
     const acceso = await persistAcceso({
       socio_id: null,
       socio_nombre: 'Desconocido',
-      qr_token: cleanToken || 'vacio',
+      qr_token: cleanToken,
       permitido: false,
       motivo,
       fecha_acceso: nowISO,
     });
-    return { permitido: false, socio: null, dias: 0, motivo, acceso };
+    return {
+      kind: 'denied',
+      permitido: false,
+      socio: null,
+      photoUrl: null,
+      dias: 0,
+      motivo,
+      acceso,
+    };
   }
 
+  const photoUrl = await resolveSocioPhotoUrl(matchedSocio);
   const dias = diffDaysFromToday(matchedSocio.fecha_vencimiento);
-  const permitido = matchedSocio.fecha_vencimiento >= today;
-  const motivo = permitido
-    ? dias === 0
-      ? 'Pase activo (vence hoy)'
-      : `Pase activo (quedan ${dias} días)`
-    : `Cuota vencida (hace ${Math.abs(dias)} días)`;
+  const isUpToDate = matchedSocio.fecha_vencimiento >= today;
 
+  if (!isUpToDate) {
+    const motivo = `Cuota vencida (hace ${Math.abs(dias)} días)`;
+    const acceso = await persistAcceso({
+      socio_id: matchedSocio.id,
+      socio_nombre: matchedSocio.nombre,
+      qr_token: matchedSocio.qr_token,
+      permitido: false,
+      motivo,
+      fecha_acceso: nowISO,
+    });
+    return {
+      kind: 'denied',
+      permitido: false,
+      socio: matchedSocio,
+      photoUrl,
+      dias,
+      motivo,
+      acceso,
+    };
+  }
+
+  // 2. Check for previous permitted entry TODAY (state + localStorage + Supabase)
+  const combinedAccesos = new Map<string, Acceso>();
+  for (const a of loadCachedAccesos()) combinedAccesos.set(a.id, a);
+  for (const a of knownAccesos) combinedAccesos.set(a.id, a);
+
+  let previousTodayEntries = Array.from(combinedAccesos.values()).filter(
+    (a) =>
+      a.permitido &&
+      (a.socio_id === matchedSocio!.id || a.qr_token === matchedSocio!.qr_token) &&
+      isSameLocalDay(a.fecha_acceso, today)
+  );
+
+  if (previousTodayEntries.length === 0 && isSupabaseConfigured && supabase) {
+    try {
+      const startOfDay = new Date();
+      startOfDay.setHours(0, 0, 0, 0);
+      const { data } = await supabase
+        .from('accesos')
+        .select('*')
+        .eq('socio_id', matchedSocio.id)
+        .eq('permitido', true)
+        .gte('fecha_acceso', startOfDay.toISOString())
+        .order('fecha_acceso', { ascending: false })
+        .limit(5);
+
+      if (data && data.length > 0) {
+        previousTodayEntries = data as Acceso[];
+      }
+    } catch {
+      // Rely on local cache when offline
+    }
+  }
+
+  if (previousTodayEntries.length > 0) {
+    previousTodayEntries.sort((a, b) => b.fecha_acceso.localeCompare(a.fecha_acceso));
+    const latestPrev = previousTodayEntries[0];
+    const prevTime = new Date(latestPrev.fecha_acceso).toLocaleTimeString('es-AR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+
+    return {
+      kind: 'rescan_warning',
+      permitido: false,
+      socio: matchedSocio,
+      photoUrl,
+      dias,
+      motivo: 'Carnet ya utilizado hoy',
+      previousEntryTime: prevTime,
+      previousEntriesToday: previousTodayEntries.length,
+    };
+  }
+
+  // 3. First valid access today -> Grant & Log
+  const motivo =
+    dias === 0 ? 'Pase activo (vence hoy)' : `Pase activo (quedan ${dias} días)`;
   const acceso = await persistAcceso({
     socio_id: matchedSocio.id,
     socio_nombre: matchedSocio.nombre,
     qr_token: matchedSocio.qr_token,
-    permitido,
+    permitido: true,
     motivo,
     fecha_acceso: nowISO,
   });
 
-  return { permitido, socio: matchedSocio, dias, motivo, acceso };
+  return {
+    kind: 'granted',
+    permitido: true,
+    socio: matchedSocio,
+    photoUrl,
+    dias,
+    motivo,
+    acceso,
+  };
+}
+
+export async function commitRescanDecision(input: {
+  socio: Socio;
+  allow: boolean;
+}): Promise<Acceso> {
+  const nowISO = new Date().toISOString();
+  return persistAcceso({
+    socio_id: input.socio.id,
+    socio_nombre: input.socio.nombre,
+    qr_token: input.socio.qr_token,
+    permitido: input.allow,
+    motivo: input.allow
+      ? 'Reingreso autorizado hoy por recepción'
+      : 'Bloqueado: carnet ya utilizado hoy',
+    fecha_acceso: nowISO,
+  });
 }
 
 async function persistAcceso(payload: Omit<Acceso, 'id'>): Promise<Acceso> {
   if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase
-      .from('accesos')
-      .insert({
-        socio_id: payload.socio_id,
-        qr_token: payload.qr_token,
-        permitido: payload.permitido,
-        motivo: payload.motivo,
-        fecha_acceso: payload.fecha_acceso,
-      })
-      .select()
-      .single();
+    try {
+      const { data, error } = await supabase
+        .from('accesos')
+        .insert({
+          socio_id: payload.socio_id,
+          qr_token: payload.qr_token,
+          permitido: payload.permitido,
+          motivo: payload.motivo,
+          fecha_acceso: payload.fecha_acceso,
+        })
+        .select()
+        .single();
 
-    if (!error && data) {
-      return {
-        ...(data as Acceso),
-        socio_nombre: payload.socio_nombre,
-      };
+      if (!error && data) {
+        const saved: Acceso = {
+          ...(data as Acceso),
+          socio_nombre: payload.socio_nombre,
+        };
+        appendCachedAcceso(saved);
+        return saved;
+      }
+    } catch {
+      // Fall back to local cache so Totem never hangs on network failure
     }
   }
 
@@ -476,11 +889,12 @@ async function persistAcceso(payload: Omit<Acceso, 'id'>): Promise<Acceso> {
     ...payload,
   };
   store.accesos = [acceso, ...store.accesos];
+  appendCachedAcceso(acceso);
   return acceso;
 }
 
 export async function fetchPublicCarnet(token: string): Promise<CarnetPublico | null> {
-  const cleanToken = token.trim();
+  const cleanToken = sanitizeQrToken(token);
   if (!cleanToken) return null;
 
   if (isSupabaseConfigured && supabase) {

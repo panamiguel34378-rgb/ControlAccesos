@@ -72,3 +72,31 @@ export function playAccessDeniedSound(): void {
   playTone(now, 210, 0.18);
   playTone(now + 0.22, 155, 0.28);
 }
+
+export function playReScanWarningSound(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime;
+
+  const playAlertNote = (startTime: number, freq: number, duration: number) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, startTime);
+
+    gain.gain.setValueAtTime(0.001, startTime);
+    gain.gain.exponentialRampToValueAtTime(0.28, startTime + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(startTime);
+    osc.stop(startTime + duration + 0.02);
+  };
+
+  playAlertNote(now, 660, 0.11);
+  playAlertNote(now + 0.14, 494, 0.11);
+  playAlertNote(now + 0.28, 660, 0.18);
+}
+

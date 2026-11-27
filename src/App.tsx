@@ -14,13 +14,15 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReceptionView } from './components/ReceptionView';
 import { TotemView } from './components/TotemView';
 import {
+  commitRescanDecision,
   createSocioWithPayment,
+  evaluateTotemScan,
   fetchGymDashboardData,
   getActiveSession,
   renewSocioMembership,
   signOutAdmin,
   uploadSocioFicha,
-  verifyAndLogAccess,
+  uploadSocioPhoto,
 } from './services/gymRepository';
 import { supabase } from './services/supabaseClient';
 import {
@@ -53,6 +55,7 @@ export default function App() {
   const [accesos, setAccesos] = useState<Acceso[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [usingCacheFallback, setUsingCacheFallback] = useState(false);
   const [showNewModal, setShowNewModal] = useState(false);
 
   useEffect(() => {
@@ -110,6 +113,7 @@ export default function App() {
       setSocios(res.socios);
       setPagos(res.pagos);
       setAccesos(res.accesos);
+      setUsingCacheFallback(Boolean(res.fromCache));
     } catch (err) {
       setDataError(
         err instanceof Error ? err.message : 'Error al cargar datos del gimnasio.'
@@ -132,6 +136,8 @@ export default function App() {
     metodo: MetodoPago;
     fichaBlob?: Blob | null;
     fichaDataUrl?: string | null;
+    fotoBlob?: Blob | null;
+    fotoDataUrl?: string | null;
   }) => {
     const { socio, pago } = await createSocioWithPayment(input);
     setSocios((prev) => [socio, ...prev]);
@@ -148,6 +154,16 @@ export default function App() {
     return updated;
   };
 
+  const handleUploadPhoto = async (input: {
+    socio: Socio;
+    fotoBlob: Blob;
+    fotoDataUrl: string;
+  }) => {
+    const updated = await uploadSocioPhoto(input);
+    setSocios((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    return updated;
+  };
+
   const handleRenewSocio = async (input: {
     socio: Socio;
     monto: number;
@@ -158,14 +174,22 @@ export default function App() {
     setPagos((prev) => [pago, ...prev]);
   };
 
-  const handleVerifyToken = useCallback(
-    async (token: string) => {
-      const result = await verifyAndLogAccess(token, socios);
-      setAccesos((prev) => [result.acceso, ...prev]);
+  const handleEvaluateTotemScan = useCallback(
+    async (rawToken: string) => {
+      const result = await evaluateTotemScan(rawToken, socios, accesos);
+      if (result.acceso) {
+        setAccesos((prev) => [result.acceso!, ...prev]);
+      }
       return result;
     },
-    [socios]
+    [socios, accesos]
   );
+
+  const handleCommitRescan = useCallback(async (socio: Socio, allow: boolean) => {
+    const acceso = await commitRescanDecision({ socio, allow });
+    setAccesos((prev) => [acceso, ...prev]);
+    return acceso;
+  }, []);
 
   const handleSignOut = async () => {
     await signOutAdmin();
@@ -308,6 +332,15 @@ export default function App() {
           <PWAInstallButton />
         </div>
 
+        {usingCacheFallback && (
+          <div
+            role="status"
+            className="mb-6 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-200"
+          >
+            Sin respuesta de Supabase · Operando con respaldo local sincronizado para no interrumpir el control de acceso.
+          </div>
+        )}
+
         {dataError && (
           <div
             role="alert"
@@ -328,6 +361,7 @@ export default function App() {
             onCreateSocio={handleCreateSocio}
             onRenewSocio={handleRenewSocio}
             onUploadFicha={handleUploadFicha}
+            onUploadPhoto={handleUploadPhoto}
           />
         )}
 
@@ -335,7 +369,8 @@ export default function App() {
           <TotemView
             socios={socios}
             accesos={accesos}
-            onVerifyToken={handleVerifyToken}
+            onEvaluateScan={handleEvaluateTotemScan}
+            onCommitRescan={handleCommitRescan}
           />
         )}
 

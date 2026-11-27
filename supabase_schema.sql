@@ -11,10 +11,12 @@ create table if not exists public.socios (
   fecha_vencimiento date not null,
   qr_token text unique not null default replace(gen_random_uuid()::text, '-', ''),
   ficha_url text,
+  foto_url text,
   created_at timestamptz not null default now()
 );
 
 alter table public.socios add column if not exists ficha_url text;
+alter table public.socios add column if not exists foto_url text;
 
 create index if not exists idx_socios_qr_token on public.socios (qr_token);
 create index if not exists idx_socios_fecha_vencimiento on public.socios (fecha_vencimiento);
@@ -129,4 +131,25 @@ create policy "Admin autenticado actualiza fichas medicas"
   on storage.objects for update
   to authenticated
   using (bucket_id = 'fichas-medicas');
+
+-- 7. Storage privado para Fotos de Socios (identidad en Tótem)
+insert into storage.buckets (id, name, public)
+values ('fotos-socios', 'fotos-socios', false)
+on conflict (id) do nothing;
+
+create policy "Admin autenticado lee fotos socios"
+  on storage.objects for select
+  to authenticated
+  using (bucket_id = 'fotos-socios');
+
+create policy "Admin autenticado sube fotos socios"
+  on storage.objects for insert
+  to authenticated
+  with check (bucket_id = 'fotos-socios');
+
+create policy "Admin autenticado actualiza fotos socios"
+  on storage.objects for update
+  to authenticated
+  using (bucket_id = 'fotos-socios');
+
 
