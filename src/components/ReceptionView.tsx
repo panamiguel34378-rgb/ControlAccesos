@@ -1,5 +1,6 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Banknote,
   BarChart3,
@@ -158,6 +159,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('todos');
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [showCajaMovements, setShowCajaMovements] = useState(false);
+  const [hourlyScope, setHourlyScope] = useState<'hoy' | '7d'>('hoy');
 
   const today = getTodayISO();
 
@@ -224,7 +226,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     return map;
   }, [socios]);
 
-  const { summary, pagosHoy, cashMetrics } = useMemo(() => {
+  const { summary, pagosHoy, cashMetrics, accessMetrics } = useMemo(() => {
     let activos = 0;
     let porVencer = 0;
     let vencidos = 0;
@@ -236,9 +238,50 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       if (dias < 0) vencidos++;
     }
 
-    const ingresosHoyCount = accesos.filter(
-      (a) => a.permitido && isSameLocalDay(a.fecha_acceso, today)
-    ).length;
+    const validAccesos = accesos.filter((a) => a.permitido);
+    let ingresosHoyCount = 0;
+    const accessDaysSet = new Set<string>();
+    const hourCountsHoy = new Map<number, number>();
+    const hourCounts7d = new Map<number, number>();
+    for (let h = 6; h <= 22; h++) {
+      hourCountsHoy.set(h, 0);
+      hourCounts7d.set(h, 0);
+    }
+
+    for (const acc of validAccesos) {
+      const isTodayAcc = isSameLocalDay(acc.fecha_acceso, today);
+      if (isTodayAcc) ingresosHoyCount++;
+
+      const d = new Date(acc.fecha_acceso);
+      accessDaysSet.add(toLocalISODate(d));
+      const hour = d.getHours();
+      if (hour >= 6 && hour <= 22) {
+        hourCounts7d.set(hour, (hourCounts7d.get(hour) || 0) + 1);
+        if (isTodayAcc) {
+          hourCountsHoy.set(hour, (hourCountsHoy.get(hour) || 0) + 1);
+        }
+      }
+    }
+
+    const totalAccessDays = Math.max(1, accessDaysSet.size);
+    const avgDailyAccesos = Math.round(validAccesos.length / totalAccessDays);
+
+    const buildHoursSeries = (map: Map<number, number>) => {
+      const list = Array.from(map.entries()).map(([hour, count]) => ({
+        hour,
+        label: `${String(hour).padStart(2, '0')}h`,
+        count,
+      }));
+      const max = Math.max(1, ...list.map((h) => h.count));
+      const peak = list.reduce(
+        (best, curr) => (curr.count > best.count ? curr : best),
+        list[0]
+      );
+      return { list, max, peak };
+    };
+
+    const hoursHoy = buildHoursSeries(hourCountsHoy);
+    const hours7d = buildHoursSeries(hourCounts7d);
 
     let efectivoHoy = 0;
     let transferenciaHoy = 0;
@@ -328,6 +371,12 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         last7Days,
         maxDayTotal,
         monthLabel: now.toLocaleDateString('es-AR', { month: 'long', year: 'numeric' }),
+      },
+      accessMetrics: {
+        todayCount: ingresosHoyCount,
+        avgDaily: avgDailyAccesos,
+        hoursHoy,
+        hours7d,
       },
     };
   }, [socios, pagos, accesos, today]);
@@ -702,99 +751,55 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         </div>
       )}
 
-      {/* Top KPI Summary Cards */}
-      <section aria-label="Resumen de recepción" className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-zinc-400">Socios Activos</span>
-            <Users className="h-4 w-4 text-emerald-400" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2.5">
-            <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
-              {loading ? '—' : summary.activos}
-            </span>
-            <span className="text-xs text-zinc-400 tabular-nums">
-              de {socios.length} totales
-            </span>
-          </div>
-          <p className="mt-2 text-xs text-zinc-500">Vencimiento igual o posterior a hoy</p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => handleFilterChange(statusFilter === 'por_vencer' ? 'todos' : 'por_vencer')}
-          className="rounded-xl border border-zinc-800 bg-zinc-900 p-5 text-left transition-colors hover:border-amber-500/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-zinc-400">Por Vencer (1 a 3 días)</span>
-            <AlertTriangle className="h-4 w-4 text-amber-400" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2.5">
-            <span className="font-mono text-3xl font-bold text-amber-400 tabular-nums">
-              {loading ? '—' : summary.porVencer}
-            </span>
-            <span className="text-xs text-zinc-400">socios</span>
-          </div>
-          <p className="mt-2 text-xs text-zinc-500">
-            {statusFilter === 'por_vencer' ? 'Filtro activo · Tocá para ver todos' : 'Tocá para filtrar por vencer'}
-          </p>
-        </button>
-
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-zinc-400">Ingresos de Hoy</span>
-            <UserCheck className="h-4 w-4 text-emerald-400" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2.5">
-            <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
-              {loading ? '—' : summary.ingresosHoyCount}
-            </span>
-            <span className="text-xs text-zinc-400">accesos</span>
-          </div>
-          <p className="mt-2 text-xs text-zinc-500">Entradas habilitadas hoy en puerta</p>
-        </div>
-
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-zinc-400">Caja de Hoy</span>
+      {/* 1. MONEY & CASH REGISTER METRICS (Grouped together) */}
+      <section aria-label="Métricas de dinero y caja" className="space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
             <Banknote className="h-4 w-4 text-emerald-400" />
+            <h2 className="font-display text-lg font-bold tracking-wide text-zinc-100">
+              Caja y Cobros
+            </h2>
           </div>
-          <div className="mt-2 flex items-baseline justify-between gap-2">
-            <span className="font-mono text-2xl font-bold text-emerald-400 tabular-nums sm:text-3xl">
-              {loading ? '—' : formatARS(summary.totalCajaHoy)}
-            </span>
-            <span className="text-xs text-zinc-400 tabular-nums">
-              {summary.pagosHoyCount} {summary.pagosHoyCount === 1 ? 'cobro' : 'cobros'}
-            </span>
-          </div>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-zinc-300 tabular-nums">
-              <span>Ef: <strong className="font-mono text-zinc-100">{formatARS(summary.efectivoHoy)}</strong></span>
-              <span aria-hidden="true" className="text-zinc-600">·</span>
-              <span>Tr: <strong className="font-mono text-zinc-100">{formatARS(summary.transferenciaHoy)}</strong></span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowCajaMovements((prev) => !prev)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:underline"
-            >
-              <span>{showCajaMovements ? 'Ocultar' : 'Detalle'}</span>
-              {showCajaMovements ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-            </button>
-          </div>
+          <span className="text-xs text-zinc-400 capitalize">{cashMetrics.monthLabel}</span>
         </div>
-      </section>
 
-      {/* Key Cash & Collections Metrics Panel */}
-      <section
-        aria-label="Métricas clave de caja y cobros"
-        className="grid grid-cols-1 gap-4 lg:grid-cols-12"
-      >
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:col-span-5 lg:grid-cols-1">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+          {/* Caja de Hoy */}
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-400">Caja de Hoy</span>
+              <Banknote className="h-4 w-4 text-emerald-400" />
+            </div>
+            <div className="mt-2 flex items-baseline justify-between gap-2">
+              <span className="font-mono text-3xl font-bold text-emerald-400 tabular-nums">
+                {loading ? '—' : formatARS(summary.totalCajaHoy)}
+              </span>
+              <span className="text-xs text-zinc-400 tabular-nums">
+                {summary.pagosHoyCount} {summary.pagosHoyCount === 1 ? 'cobro' : 'cobros'}
+              </span>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-zinc-300 tabular-nums">
+                <span>Ef: <strong className="font-mono text-zinc-100">{formatARS(summary.efectivoHoy)}</strong></span>
+                <span aria-hidden="true" className="text-zinc-600">·</span>
+                <span>Tr: <strong className="font-mono text-zinc-100">{formatARS(summary.transferenciaHoy)}</strong></span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCajaMovements((prev) => !prev)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:underline"
+              >
+                <span>{showCajaMovements ? 'Ocultar detalle' : 'Ver detalle'}</span>
+                {showCajaMovements ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Ingresos del Mes Actual */}
           <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-zinc-400 capitalize">
@@ -811,7 +816,6 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               </span>
             </div>
 
-            {/* Efectivo vs Transferencia monthly comparison bar */}
             {(() => {
               const total = cashMetrics.totalMes || 1;
               const efPct =
@@ -836,11 +840,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400 tabular-nums">
                     <span className="inline-flex items-center gap-1.5">
                       <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                      Efectivo: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.efectivoMes)}</strong> ({efPct}%)
+                      Ef: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.efectivoMes)}</strong> ({efPct}%)
                     </span>
                     <span className="inline-flex items-center gap-1.5">
                       <span className="h-2 w-2 rounded-full bg-sky-400" />
-                      Transf.: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.transferenciaMes)}</strong> ({trPct}%)
+                      Tr: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.transferenciaMes)}</strong> ({trPct}%)
                     </span>
                   </div>
                 </div>
@@ -848,6 +852,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
             })()}
           </div>
 
+          {/* Ticket Promedio del Mes */}
           <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-zinc-400">
@@ -863,20 +868,20 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 por cuota cobrada
               </span>
             </div>
-            <p className="mt-2 text-xs text-zinc-500 tabular-nums">
+            <p className="mt-3 text-xs text-zinc-500 tabular-nums">
               Cuota estándar configurada: <strong className="font-mono text-zinc-300">{formatARS(cuotaEstandar)}</strong>
             </p>
           </div>
         </div>
 
         {/* 7-day collections comparison chart */}
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5 lg:col-span-7">
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <BarChart3 className="h-4 w-4 text-emerald-400" />
-              <h2 className="font-display text-xl font-bold text-zinc-100">
+              <h3 className="font-display text-lg font-bold text-zinc-100">
                 Recaudación Últimos 7 Días
-              </h2>
+              </h3>
             </div>
             <span className="font-mono text-xs text-zinc-400 tabular-nums">
               Hoy: {formatARS(summary.totalCajaHoy)}
@@ -884,7 +889,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
           </div>
 
           <div
-            className="mt-5 flex h-44 items-end gap-2 sm:gap-3"
+            className="mt-4 flex h-36 items-end gap-2 sm:gap-3"
             role="img"
             aria-label="Gráfico comparativo de cobros en los últimos 7 días"
           >
@@ -927,67 +932,248 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
             })}
           </div>
         </div>
+
+        {/* Read-only Immutable Cash Register Ledger */}
+        {showCajaMovements && (
+          <div
+            aria-label="Movimientos de caja de hoy"
+            className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                <h3 className="font-display text-xl font-bold text-zinc-100">
+                  Historial de Cobros de Hoy (Solo lectura)
+                </h3>
+              </div>
+              <span className="font-mono text-xs text-zinc-400 tabular-nums">
+                {pagosHoy.length} movimientos
+              </span>
+            </div>
+
+            <div className="mt-3 flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs text-zinc-400">
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <span>
+                Por seguridad contable, los pagos históricos no se editan ni eliminan. Si cargaste un cobro erróneo, registrá un ajuste o nota aparte sin borrar el historial.
+              </span>
+            </div>
+
+            {pagosHoy.length === 0 ? (
+              <p className="py-6 text-center text-xs text-zinc-500">
+                Aún no se registraron pagos en la jornada de hoy.
+              </p>
+            ) : (
+              <div className="mt-3 divide-y divide-zinc-800/70 text-xs">
+                {pagosHoy.map((p) => {
+                  const timeStr = new Date(p.fecha_pago).toLocaleTimeString('es-AR', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    hour12: false,
+                  });
+                  return (
+                    <div key={p.id} className="flex items-center justify-between gap-3 py-2.5">
+                      <div className="min-w-0">
+                        <span className="font-semibold text-zinc-100">
+                          {socioNameMap.get(p.socio_id) || 'Socio'}
+                        </span>
+                        <span className="mx-2 text-zinc-600">·</span>
+                        <span className="text-zinc-400">{p.metodo}</span>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
+                        <span className="text-zinc-500">{timeStr}</span>
+                        <span className="font-semibold text-emerald-400">
+                          {formatARS(Number(p.monto))}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
-      {/* Read-only Immutable Cash Register Ledger */}
-      {showCajaMovements && (
-        <section
-          aria-label="Movimientos de caja de hoy"
-          className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-emerald-400" />
-              <h2 className="font-display text-xl font-bold text-zinc-100">
-                Historial de Cobros de Hoy (Solo lectura)
-              </h2>
+      {/* 2. MEMBERS & ACCESS METRICS + HOURLY CHECK-IN COUNTER (Grouped together) */}
+      <section aria-label="Métricas de socios y accesos por hora" className="space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Activity className="h-4 w-4 text-emerald-400" />
+            <h2 className="font-display text-lg font-bold tracking-wide text-zinc-100">
+              Socios y Accesos
+            </h2>
+          </div>
+          <span className="text-xs text-zinc-400 tabular-nums">
+            {socios.length} socios registrados
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          {/* Grouped Member & Access KPI Cards */}
+          <div className="grid grid-cols-2 gap-4 lg:col-span-5">
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-400">Socios Activos</span>
+                <Users className="h-4 w-4 text-emerald-400" />
+              </div>
+              <p className="mt-2 font-mono text-3xl font-bold text-zinc-100 tabular-nums">
+                {loading ? '—' : summary.activos}
+              </p>
+              <p className="mt-1 text-xs text-zinc-500 tabular-nums">
+                de {socios.length} totales
+              </p>
             </div>
-            <span className="font-mono text-xs text-zinc-400 tabular-nums">
-              {pagosHoy.length} movimientos
-            </span>
+
+            <button
+              type="button"
+              onClick={() => handleFilterChange(statusFilter === 'por_vencer' ? 'todos' : 'por_vencer')}
+              className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 text-left transition-colors hover:border-amber-500/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 sm:p-5"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-400">Por Vencer (1–3d)</span>
+                <AlertTriangle className="h-4 w-4 text-amber-400" />
+              </div>
+              <p className="mt-2 font-mono text-3xl font-bold text-amber-400 tabular-nums">
+                {loading ? '—' : summary.porVencer}
+              </p>
+              <p className="mt-1 text-xs text-zinc-500">
+                {statusFilter === 'por_vencer' ? 'Filtro activo' : 'Tocá para filtrar'}
+              </p>
+            </button>
+
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-400">Ingresos de Hoy</span>
+                <UserCheck className="h-4 w-4 text-emerald-400" />
+              </div>
+              <p className="mt-2 font-mono text-3xl font-bold text-zinc-100 tabular-nums">
+                {loading ? '—' : accessMetrics.todayCount}
+              </p>
+              <p className="mt-1 text-xs text-zinc-500">Accesos habilitados hoy</p>
+            </div>
+
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-400">Promedio Diario</span>
+                <Activity className="h-4 w-4 text-emerald-400" />
+              </div>
+              <p className="mt-2 font-mono text-3xl font-bold text-zinc-100 tabular-nums">
+                {loading ? '—' : accessMetrics.avgDaily}
+              </p>
+              <p className="mt-1 text-xs text-zinc-500 tabular-nums">
+                Pico 7d: <strong className="font-mono text-zinc-300">{accessMetrics.hours7d.peak.label}</strong>
+              </p>
+            </div>
           </div>
 
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs text-zinc-400">
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-            <span>
-              Por seguridad contable, los pagos históricos no se editan ni eliminan. Si cargaste un cobro erróneo, registrá un ajuste o nota aparte sin borrar el historial.
-            </span>
-          </div>
-
-          {pagosHoy.length === 0 ? (
-            <p className="py-6 text-center text-xs text-zinc-500">
-              Aún no se registraron pagos en la jornada de hoy.
-            </p>
-          ) : (
-            <div className="mt-3 divide-y divide-zinc-800/70 text-xs">
-              {pagosHoy.map((p) => {
-                const timeStr = new Date(p.fecha_pago).toLocaleTimeString('es-AR', {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                  hour12: false,
-                });
-                return (
-                  <div key={p.id} className="flex items-center justify-between gap-3 py-2.5">
-                    <div className="min-w-0">
-                      <span className="font-semibold text-zinc-100">
-                        {socioNameMap.get(p.socio_id) || 'Socio'}
-                      </span>
-                      <span className="mx-2 text-zinc-600">·</span>
-                      <span className="text-zinc-400">{p.metodo}</span>
+          {/* Hourly Check-in Counter Chart (06h - 22h) */}
+          {(() => {
+            const series =
+              hourlyScope === 'hoy' ? accessMetrics.hoursHoy : accessMetrics.hours7d;
+            return (
+              <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5 lg:col-span-7">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <BarChart3 className="h-4 w-4 text-emerald-400" />
+                      <h3 className="font-display text-lg font-bold text-zinc-100">
+                        Ingresos por Hora (06:00 a 22:00)
+                      </h3>
                     </div>
-                    <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
-                      <span className="text-zinc-500">{timeStr}</span>
-                      <span className="font-semibold text-emerald-400">
-                        {formatARS(Number(p.monto))}
-                      </span>
-                    </div>
+                    <p className="mt-0.5 text-xs text-zinc-400 tabular-nums">
+                      Hora pico {hourlyScope === 'hoy' ? 'hoy' : 'últimos 7d'}:{' '}
+                      <strong className="font-mono text-emerald-400">
+                        {series.peak.label} ({series.peak.count})
+                      </strong>
+                    </p>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
+
+                  <div
+                    role="tablist"
+                    aria-label="Período de ingresos por hora"
+                    className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={hourlyScope === 'hoy'}
+                      onClick={() => setHourlyScope('hoy')}
+                      className={`min-h-[32px] rounded-md px-2.5 text-xs font-semibold transition-colors ${
+                        hourlyScope === 'hoy'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Hoy
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={hourlyScope === '7d'}
+                      onClick={() => setHourlyScope('7d')}
+                      className={`min-h-[32px] rounded-md px-2.5 text-xs font-semibold transition-colors ${
+                        hourlyScope === '7d'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Últimos 7d
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  className="mt-5 flex h-44 items-end gap-1 sm:gap-1.5"
+                  role="img"
+                  aria-label="Contador por hora con cantidad de ingresos de socios"
+                >
+                  {series.list.map((bar) => {
+                    const heightPct =
+                      bar.count > 0
+                        ? Math.max(10, Math.round((bar.count / series.max) * 100))
+                        : 4;
+                    const isPeak = bar.hour === series.peak.hour && bar.count > 0;
+                    return (
+                      <div
+                        key={bar.hour}
+                        className="group flex h-full flex-1 flex-col items-center justify-end gap-1"
+                      >
+                        <span
+                          className={`font-mono text-[10px] tabular-nums ${
+                            isPeak
+                              ? 'font-bold text-emerald-400'
+                              : bar.count > 0
+                              ? 'text-zinc-300'
+                              : 'text-zinc-600'
+                          }`}
+                        >
+                          {bar.count}
+                        </span>
+                        <div className="flex w-full flex-1 items-end">
+                          <div
+                            style={{ height: `${heightPct}%` }}
+                            title={`${bar.label}: ${bar.count} ingresos`}
+                            className={`w-full rounded-t transition-colors ${
+                              isPeak
+                                ? 'bg-emerald-400'
+                                : bar.count > 0
+                                ? 'bg-emerald-500/45 group-hover:bg-emerald-500/75'
+                                : 'bg-zinc-800'
+                            }`}
+                          />
+                        </div>
+                        <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                          {bar.hour % 2 === 0 ? bar.label : ''}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      </section>
 
       {/* Search + Segmented Filters + Mobile CTA */}
       <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5">
