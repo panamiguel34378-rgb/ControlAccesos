@@ -54,3 +54,9 @@ export interface AdminSession {
   email: string;
   mode: 'supabase' | 'demo';
 }
+
+export interface GymSettings {
+  cuotaEstandar: number;
+  logoUrl: string | null;
+}
+

@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { CheckCircle2, Clock, Dumbbell, ShieldAlert, XCircle } from 'lucide-react';
+import { CheckCircle2, Clock, ShieldAlert, XCircle } from 'lucide-react';
 import { fetchPublicCarnet } from '../services/gymRepository';
+import { loadGymSettings } from '../services/localCache';
 import { CarnetPublico } from '../types/gym';
 import { formatDateAR } from '../utils/dates';
+import { NitrixLogo } from './NitrixLogo';
 
 interface CarnetPublicViewProps {
   token: string;
@@ -14,6 +16,7 @@ export const CarnetPublicView: React.FC<CarnetPublicViewProps> = ({ token }) => 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => new Date());
+  const settings = loadGymSettings();
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -65,11 +68,9 @@ export const CarnetPublicView: React.FC<CarnetPublicViewProps> = ({ token }) => 
         {/* Gym Header */}
         <div className="flex items-center justify-between border-b border-zinc-800 px-6 py-4">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
-              <Dumbbell className="h-5 w-5" />
-            </div>
+            <NitrixLogo logoUrl={settings.logoUrl} sizeClass="h-9 w-9" />
             <span className="font-display text-2xl font-bold tracking-wide text-zinc-100">
-              {carnet?.gym_nombre || 'Forza Gym'}
+              {carnet?.gym_nombre || 'Nitrix'}
             </span>
           </div>
           <span className="text-xs font-medium text-zinc-400">Carnet Digital</span>

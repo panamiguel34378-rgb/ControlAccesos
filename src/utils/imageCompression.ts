@@ -125,3 +125,47 @@ export function compressSocioPhoto(file: File): Promise<CompressedImageResult> {
     targetMaxBytes: 120 * 1024,
   });
 }
+
+export async function compressGymLogo(file: File): Promise<CompressedImageResult> {
+  const img = await loadImageFromFile(file);
+  const maxWidth = 400;
+  const scale = img.naturalWidth > maxWidth ? maxWidth / img.naturalWidth : 1;
+  const width = Math.max(1, Math.round(img.naturalWidth * scale));
+  const height = Math.max(1, Math.round(img.naturalHeight * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Tu navegador no soporta compresión por canvas.');
+  }
+
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => {
+        if (!b) {
+          reject(new Error('No se pudo procesar el logo.'));
+          return;
+        }
+        resolve(b);
+      },
+      'image/png',
+      0.92
+    );
+  });
+
+  const dataUrl = await blobToDataUrl(blob);
+  return {
+    blob,
+    dataUrl,
+    sizeKB: Math.max(1, Math.round(blob.size / 1024)),
+    width,
+    height,
+  };
+}
+

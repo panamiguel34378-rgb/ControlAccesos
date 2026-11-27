@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import {
   AlertTriangle,
@@ -7,16 +7,22 @@ import {
   CheckCircle2,
   Keyboard,
   RefreshCw,
-  ShieldAlert,
-  ShieldCheck,
-  ShieldX,
+  Search,
   Sun,
   User,
+  UserCheck,
   XCircle,
 } from 'lucide-react';
 import { TotemCheckOutcome } from '../services/gymRepository';
 import { Acceso, Socio } from '../types/gym';
-import { getTodayISO, isSameLocalDay, sanitizeQrToken } from '../utils/dates';
+import {
+  getSocioStatus,
+  getTodayISO,
+  isSameLocalDay,
+  normalizeSearchText,
+  sanitizePhone,
+  sanitizeQrToken,
+} from '../utils/dates';
 import {
   playAccessDeniedSound,
   playAccessGrantedSound,
@@ -108,8 +114,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
   const isManualTypingRef = useRef(false);
 
   const [usbBuffer, setUsbBuffer] = useState('');
-  const [manualOpen, setManualOpen] = useState(false);
-  const [manualToken, setManualToken] = useState('');
+  const [manualQuery, setManualQuery] = useState('');
   const [manualError, setManualError] = useState<string | null>(null);
   const [cameraOn, setCameraOn] = useState(false);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
@@ -119,6 +124,32 @@ export const TotemView: React.FC<TotemViewProps> = ({
   const [rescanAlert, setRescanAlert] = useState<RescanAlertState | null>(null);
   const [resolvingRescan, setResolvingRescan] = useState(false);
   const [usbFocused, setUsbFocused] = useState(true);
+
+  const today = getTodayISO();
+
+  const ingresosHoyCount = useMemo(
+    () =>
+      accesos.filter((a) => a.permitido && isSameLocalDay(a.fecha_acceso, today)).length,
+    [accesos, today]
+  );
+
+  const manualMatches = useMemo(() => {
+    const trimmed = manualQuery.trim();
+    if (trimmed.length < 2) return [];
+    const q = normalizeSearchText(trimmed);
+    const digits = sanitizePhone(trimmed);
+    const results: Socio[] = [];
+    for (const s of socios) {
+      const nameHit = q ? normalizeSearchText(s.nombre).includes(q) : false;
+      const phoneHit = digits.length >= 3 ? sanitizePhone(s.telefono).includes(digits) : false;
+      const tokenHit = q ? s.qr_token.toLowerCase().includes(q) : false;
+      if (nameHit || phoneHit || tokenHit) {
+        results.push(s);
+        if (results.length >= 6) break;
+      }
+    }
+    return results;
+  }, [socios, manualQuery]);
 
   const showTimedOverlay = useCallback((next: FeedbackOverlayState, ms: number) => {
     if (overlayTimerRef.current) {
@@ -131,11 +162,11 @@ export const TotemView: React.FC<TotemViewProps> = ({
   }, []);
 
   const processScan = useCallback(
-    async (rawToken: string, source: 'usb' | 'camera' | 'demo') => {
+    async (rawToken: string, source: 'usb' | 'camera' | 'manual') => {
       const cleanToken = sanitizeQrToken(rawToken);
       if (!cleanToken) {
-        if (source === 'usb') {
-          setManualError('Token QR inválido o demasiado corto.');
+        if (source === 'manual') {
+          setManualError('No se encontró un socio o token QR válido.');
         }
         return;
       }
@@ -281,7 +312,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
     };
   }, [rescanAlert]);
 
-  // Screen Wake Lock API so kiosk/mobile screen stays awake
+  // Screen Wake Lock API so access device screen stays awake
   useEffect(() => {
     let wakeLock: WakeLockSentinel | null = null;
     let mounted = true;
@@ -330,7 +361,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
 
     let cancelled = false;
     setCameraError(null);
-    const scannerId = 'forza-totem-qr-reader';
+    const scannerId = 'nitrix-access-qr-reader';
     const html5Qr = new Html5Qrcode(scannerId);
     scannerRef.current = html5Qr;
 
@@ -390,69 +421,37 @@ export const TotemView: React.FC<TotemViewProps> = ({
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = sanitizeQrToken(manualToken);
-    if (!cleaned) {
-      setManualError('Ingresá un token válido (mínimo 4 caracteres, sin espacios ni símbolos inválidos).');
+    if (manualMatches.length === 1) {
+      const target = manualMatches[0];
+      setManualQuery('');
+      isManualTypingRef.current = false;
+      manualInputRef.current?.blur();
+      processScan(target.qr_token, 'manual');
       return;
     }
+
+    const cleaned = sanitizeQrToken(manualQuery);
+    if (cleaned) {
+      setManualError(null);
+      setManualQuery('');
+      isManualTypingRef.current = false;
+      manualInputRef.current?.blur();
+      processScan(cleaned, 'manual');
+      return;
+    }
+
+    setManualError('Seleccioná un socio de la lista o ingresá un token QR válido.');
+  };
+
+  const handlePickManualSocio = (socio: Socio) => {
+    setManualQuery('');
     setManualError(null);
-    setManualToken('');
     isManualTypingRef.current = false;
-    setManualOpen(false);
-    processScan(cleaned, 'usb');
+    manualInputRef.current?.blur();
+    processScan(socio.qr_token, 'manual');
   };
 
-  const handleSimulateValid = () => {
-    const today = getTodayISO();
-    const usedIdsToday = new Set(
-      accesos
-        .filter((a) => a.permitido && isSameLocalDay(a.fecha_acceso, today) && a.socio_id)
-        .map((a) => a.socio_id!)
-    );
-    const freshValid =
-      socios.find((s) => s.fecha_vencimiento >= today && !usedIdsToday.has(s.id)) ||
-      socios.find((s) => s.fecha_vencimiento >= today);
-    if (freshValid) {
-      processScan(freshValid.qr_token, 'demo');
-    }
-  };
-
-  const handleSimulateExpired = () => {
-    const today = getTodayISO();
-    const expired = socios.find((s) => s.fecha_vencimiento < today);
-    if (expired) {
-      processScan(expired.qr_token, 'demo');
-    } else {
-      processScan('token-inexistente-demo', 'demo');
-    }
-  };
-
-  const handleSimulateRescan = () => {
-    const today = getTodayISO();
-    const alreadyToday = accesos.find(
-      (a) => a.permitido && isSameLocalDay(a.fecha_acceso, today) && a.socio_id
-    );
-    const matchingSocio = alreadyToday
-      ? socios.find(
-          (s) => s.id === alreadyToday.socio_id && s.fecha_vencimiento >= today
-        )
-      : null;
-
-    if (matchingSocio) {
-      processScan(matchingSocio.qr_token, 'demo');
-      return;
-    }
-
-    // If no active member scanned yet today, trigger one scan then re-scan demo
-    const valid = socios.find((s) => s.fecha_vencimiento >= today);
-    if (valid) {
-      onEvaluateScan(valid.qr_token).then(() => {
-        processScan(valid.qr_token, 'demo');
-      });
-    }
-  };
-
-  const recentAccesos = accesos.slice(0, 6);
+  const recentAccesos = accesos.slice(0, 8);
 
   return (
     <div className="space-y-6">
@@ -470,7 +469,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
       />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Left/Main Scanner Control Column */}
+        {/* Left/Main Scanner & Manual Lookup Column */}
         <section className="rounded-2xl border border-zinc-800 bg-zinc-900 p-5 sm:p-6 lg:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -478,19 +477,26 @@ export const TotemView: React.FC<TotemViewProps> = ({
                 Control de Acceso Híbrido
               </h2>
               <p className="mt-0.5 text-xs text-zinc-400">
-                Lector QR USB Plug &amp; Play · Cámara integrada · Detección de re-escaneo
+                Lector QR USB Plug &amp; Play · Cámara integrada · Búsqueda manual en puerta
               </p>
             </div>
 
-            <div className="flex items-center gap-3 text-xs text-zinc-400">
-              <span className="inline-flex items-center gap-1.5">
+            <div className="flex items-center gap-4 text-xs text-zinc-400">
+              <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5">
+                <UserCheck className="h-4 w-4 text-emerald-400" />
+                <span className="text-zinc-400">Ingresos hoy:</span>
+                <strong className="font-mono text-sm font-bold text-white tabular-nums">
+                  {ingresosHoyCount}
+                </strong>
+              </div>
+              <span className="hidden items-center gap-1.5 sm:inline-flex">
                 <Sun className={`h-4 w-4 ${wakeLockActive ? 'text-emerald-400' : 'text-zinc-500'}`} />
                 <span>{wakeLockActive ? 'Pantalla activa' : 'Wake Lock listo'}</span>
               </span>
             </div>
           </div>
 
-          {/* USB Status + Manual Input */}
+          {/* USB Status */}
           <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950 p-4">
             <div className="flex items-center gap-3">
               <Keyboard className={`h-5 w-5 ${usbFocused ? 'text-emerald-400' : 'text-zinc-500'}`} />
@@ -503,58 +509,94 @@ export const TotemView: React.FC<TotemViewProps> = ({
                 </p>
               </div>
             </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setManualError(null);
-                setManualOpen((prev) => !prev);
-                isManualTypingRef.current = !manualOpen;
-                window.setTimeout(() => {
-                  if (!manualOpen) manualInputRef.current?.focus();
-                }, 50);
-              }}
-              className="min-h-[40px] rounded-lg border border-zinc-700 px-3 text-xs font-medium text-zinc-300 hover:border-zinc-500 hover:text-white"
-            >
-              {manualOpen ? 'Ocultar ingreso manual' : 'Ingreso manual'}
-            </button>
           </div>
 
-          {manualOpen && (
-            <form onSubmit={handleManualSubmit} className="mt-3 space-y-2">
-              <div className="flex gap-2">
+          {/* Manual Search / Check-in by Name, Phone or Token */}
+          <form onSubmit={handleManualSubmit} className="mt-4 space-y-2">
+            <label htmlFor="manual-access-search" className="block text-xs font-medium text-zinc-300">
+              Ingreso manual (buscar socio por nombre, teléfono o token QR)
+            </label>
+            <div className="flex gap-2">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
                 <input
+                  id="manual-access-search"
                   ref={manualInputRef}
                   type="text"
                   maxLength={128}
-                  value={manualToken}
+                  value={manualQuery}
                   onFocus={() => {
                     isManualTypingRef.current = true;
                   }}
                   onBlur={() => {
-                    isManualTypingRef.current = false;
+                    window.setTimeout(() => {
+                      if (document.activeElement !== manualInputRef.current) {
+                        isManualTypingRef.current = false;
+                      }
+                    }, 150);
                   }}
-                  onChange={(e) => setManualToken(e.target.value)}
-                  placeholder="Pegá o escribí el qr_token (ej. forza-lucas-activo)"
-                  className="min-h-[44px] flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+                  onChange={(e) => {
+                    setManualError(null);
+                    setManualQuery(e.target.value);
+                  }}
+                  placeholder="Escribí nombre, teléfono o pegá el token QR..."
+                  className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
                 />
-                <button
-                  type="submit"
-                  className="min-h-[44px] rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
-                >
-                  Validar
-                </button>
               </div>
-              {manualError && (
-                <p role="alert" className="text-xs text-red-400">
-                  {manualError}
-                </p>
-              )}
-            </form>
-          )}
+              <button
+                type="submit"
+                className="min-h-[44px] rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 whitespace-nowrap shrink-0"
+              >
+                Validar
+              </button>
+            </div>
+
+            {manualMatches.length > 0 && (
+              <div className="divide-y divide-zinc-800 rounded-xl border border-zinc-800 bg-zinc-950">
+                {manualMatches.map((socio) => {
+                  const st = getSocioStatus(socio.fecha_vencimiento);
+                  return (
+                    <button
+                      key={socio.id}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handlePickManualSocio(socio)}
+                      className="flex min-h-[48px] w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-zinc-900"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-zinc-100">
+                          {socio.nombre}
+                        </p>
+                        <p className="font-mono text-xs text-zinc-400 tabular-nums">
+                          {socio.telefono}
+                        </p>
+                      </div>
+                      <span
+                        className={`shrink-0 text-xs font-semibold tabular-nums ${
+                          st.kind === 'active'
+                            ? 'text-emerald-400'
+                            : st.kind === 'expiring'
+                            ? 'text-amber-400'
+                            : 'text-red-400'
+                        }`}
+                      >
+                        {st.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {manualError && (
+              <p role="alert" className="text-xs text-red-400">
+                {manualError}
+              </p>
+            )}
+          </form>
 
           {/* Camera Toggle & Preview */}
-          <div className="mt-5">
+          <div className="mt-5 border-t border-zinc-800 pt-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
@@ -618,53 +660,20 @@ export const TotemView: React.FC<TotemViewProps> = ({
 
             <div className="mt-4 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
               <div
-                id="forza-totem-qr-reader"
+                id="nitrix-access-qr-reader"
                 className={cameraOn ? 'min-h-[280px] w-full' : 'hidden'}
               />
               {!cameraOn && (
-                <div className="flex min-h-[220px] flex-col items-center justify-center px-6 py-10 text-center">
+                <div className="flex min-h-[210px] flex-col items-center justify-center px-6 py-10 text-center">
                   <Camera className="h-10 w-10 text-zinc-600" />
                   <p className="mt-3 text-sm font-medium text-zinc-300">
                     Cámara apagada (modo lector USB activo)
                   </p>
                   <p className="mt-1 max-w-sm text-xs text-zinc-500">
-                    Encendé la cámara para usar el dispositivo como tótem óptico en la entrada, o conectá un lector USB directamente.
+                    Encendé la cámara para escanear carnets digitales en puerta o utilizá el lector QR USB y la búsqueda manual.
                   </p>
                 </div>
               )}
-            </div>
-          </div>
-
-          {/* Demo Simulation Buttons */}
-          <div className="mt-5 border-t border-zinc-800 pt-5">
-            <p className="text-xs font-medium text-zinc-400">
-              Pruebas rápidas de tótem (identidad con foto, audio Web Audio API y alerta de re-escaneo)
-            </p>
-            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <button
-                type="button"
-                onClick={handleSimulateValid}
-                className="flex min-h-[48px] items-center justify-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25 sm:text-sm"
-              >
-                <ShieldCheck className="h-4 w-4 shrink-0" />
-                <span>Simular Válido</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleSimulateRescan}
-                className="flex min-h-[48px] items-center justify-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/25 sm:text-sm"
-              >
-                <ShieldAlert className="h-4 w-4 shrink-0" />
-                <span>Simular Re-escaneo</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleSimulateExpired}
-                className="flex min-h-[48px] items-center justify-center gap-2 rounded-lg border border-red-500/40 bg-red-500/15 px-3 text-xs font-semibold text-red-300 transition-colors hover:bg-red-500/25 sm:text-sm"
-              >
-                <ShieldX className="h-4 w-4 shrink-0" />
-                <span>Simular Vencido</span>
-              </button>
             </div>
           </div>
         </section>
@@ -672,9 +681,14 @@ export const TotemView: React.FC<TotemViewProps> = ({
         {/* Right Column: Live Recent Check-ins */}
         <section className="rounded-2xl border border-zinc-800 bg-zinc-900 p-5 sm:p-6 lg:col-span-5">
           <div className="flex items-center justify-between">
-            <h3 className="font-display text-xl font-bold text-zinc-100">
-              Últimos Ingresos
-            </h3>
+            <div>
+              <h3 className="font-display text-xl font-bold text-zinc-100">
+                Últimos Ingresos
+              </h3>
+              <p className="text-xs text-zinc-400 tabular-nums">
+                {ingresosHoyCount} ingresos válidos en la jornada de hoy
+              </p>
+            </div>
             <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400 tabular-nums">
               <RefreshCw className="h-3.5 w-3.5 text-zinc-500" />
               <span>{accesos.length} registros</span>

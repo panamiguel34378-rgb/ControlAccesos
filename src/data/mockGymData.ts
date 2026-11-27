@@ -36,18 +36,18 @@ export function createMockGymData(): {
   const pagos: Pago[] = [];
   const accesos: Acceso[] = [];
 
-  // Featured deterministic members for immediate Totem / Carnet testing
+  // Featured deterministic members for immediate Control de Acceso / Carnet testing
   const featured: Array<{
     nombre: string;
     telefono: string;
     offsetDays: number;
     token: string;
   }> = [
-    { nombre: 'Lucas Fernández', telefono: '5491155443321', offsetDays: 24, token: 'forza-lucas-activo' },
-    { nombre: 'Camila Rodríguez', telefono: '5491166332210', offsetDays: 2, token: 'forza-camila-vence' },
-    { nombre: 'Martín Acosta', telefono: '5491144778899', offsetDays: -5, token: 'forza-martin-vencido' },
-    { nombre: 'Sofía Pereyra', telefono: '5491133889900', offsetDays: -42, token: 'forza-sofia-winback' },
-    { nombre: 'Mateo Benítez', telefono: '5491122994455', offsetDays: 18, token: 'forza-mateo-activo' },
+    { nombre: 'Lucas Fernández', telefono: '5491155443321', offsetDays: 24, token: 'nitrix-lucas-activo' },
+    { nombre: 'Camila Rodríguez', telefono: '5491166332210', offsetDays: 2, token: 'nitrix-camila-vence' },
+    { nombre: 'Martín Acosta', telefono: '5491144778899', offsetDays: -5, token: 'nitrix-martin-vencido' },
+    { nombre: 'Sofía Pereyra', telefono: '5491133889900', offsetDays: -42, token: 'nitrix-sofia-inactiva' },
+    { nombre: 'Mateo Benítez', telefono: '5491122994455', offsetDays: 18, token: 'nitrix-mateo-activo' },
   ];
 
   featured.forEach((f, idx) => {
@@ -77,7 +77,7 @@ export function createMockGymData(): {
     // ~72% active (4..30 days)
     // ~6% expiring soon (1..3 days)
     // ~11% recent overdue (1..15 days)
-    // ~11% win-back (>30 days overdue)
+    // ~11% inactive (>15 days overdue)
     const bucket = rand();
     let offsetDays: number;
     if (bucket < 0.72) {
@@ -87,7 +87,7 @@ export function createMockGymData(): {
     } else if (bucket < 0.89) {
       offsetDays = -Math.floor(1 + rand() * 15);
     } else {
-      offsetDays = -Math.floor(31 + rand() * 75);
+      offsetDays = -Math.floor(16 + rand() * 85);
     }
 
     const id = `socio-${String(i + 1).padStart(3, '0')}`;
@@ -99,13 +99,15 @@ export function createMockGymData(): {
       nombre,
       telefono,
       fecha_vencimiento: addDaysISO(today, offsetDays),
-      qr_token: `fg-${tokenHex}`,
+      qr_token: `nx-${tokenHex}`,
       created_at: createdAt,
     });
   }
 
-  // Generate today's cash register payments (11 payments today: mix of Efectivo & Transferencia)
+  // Generate today's payments (11 payments) + earlier days in current month / last 7 days
   const now = new Date();
+  let pagoSeq = 1;
+
   for (let p = 0; p < 11; p++) {
     const s = socios[(p * 7) % socios.length];
     const hourOffset = Math.max(0, Math.min(now.getHours(), 8 + p));
@@ -116,20 +118,49 @@ export function createMockGymData(): {
     pagos.push({
       id: `pago-hoy-${p + 1}`,
       socio_id: s.id,
-      monto: p === 4 ? 28000 : 31000,
+      monto: p === 4 ? 28000 : p === 8 ? 35000 : 31000,
       metodo: p % 3 === 0 ? 'Efectivo' : 'Transferencia',
       fecha_pago: payDate.toISOString(),
     });
   }
 
-  // Realistic gym hour weights (06:00 to 22:00) with morning & evening peaks
+  // Seed up to 26 days back (covering both current month & last 7 days)
+  const daysToSeed = Math.max(14, now.getDate() - 1);
+  for (let dayBack = 1; dayBack <= daysToSeed; dayBack++) {
+    const targetDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayBack);
+    const dailyPayments = 7 + Math.floor(rand() * 8);
+    for (let k = 0; k < dailyPayments; k++) {
+      const s = socios[Math.floor(rand() * socios.length)];
+      const hour = 8 + Math.floor(rand() * 13);
+      const min = Math.floor(rand() * 60);
+      const ts = new Date(
+        targetDate.getFullYear(),
+        targetDate.getMonth(),
+        targetDate.getDate(),
+        hour,
+        min,
+        0
+      ).toISOString();
+      const amountVariant = rand() < 0.14 ? 27000 : rand() < 0.1 ? 35000 : 31000;
+      pagos.push({
+        id: `pago-hist-${pagoSeq++}`,
+        socio_id: s.id,
+        monto: amountVariant,
+        metodo: rand() < 0.36 ? 'Efectivo' : 'Transferencia',
+        fecha_pago: ts,
+      });
+    }
+  }
+
+  pagos.sort((a, b) => b.fecha_pago.localeCompare(a.fecha_pago));
+
+  // Realistic gym hour weights (06:00 to 22:00)
   const hourWeights: Array<[number, number]> = [
     [6, 3], [7, 8], [8, 14], [9, 16], [10, 11], [11, 7],
     [12, 6], [13, 5], [14, 6], [15, 8], [16, 11], [17, 17],
     [18, 26], [19, 31], [20, 27], [21, 15], [22, 5],
   ];
 
-  // Generate 7 days of historical check-ins + today's check-ins
   const activeSocios = socios.filter((s) => s.fecha_vencimiento >= today);
   const expiredSocios = socios.filter((s) => s.fecha_vencimiento < today);
 
@@ -137,7 +168,6 @@ export function createMockGymData(): {
   for (let dayBack = 6; dayBack >= 0; dayBack--) {
     const baseDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayBack);
     for (const [hour, weight] of hourWeights) {
-      // Skip future hours on today
       if (dayBack === 0 && hour > now.getHours()) continue;
 
       const countForHour = Math.max(1, Math.round(weight * (0.45 + rand() * 0.45)));

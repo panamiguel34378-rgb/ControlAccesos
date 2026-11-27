@@ -1,10 +1,14 @@
-import { Acceso, Socio } from '../types/gym';
+import { Acceso, GymSettings, Pago, Socio } from '../types/gym';
 
-const SOCIOS_CACHE_KEY = 'forza_cache_socios_v1';
-const ACCESOS_CACHE_KEY = 'forza_cache_accesos_v1';
-const FOTO_TOKEN_INDEX_KEY = 'forza_cache_foto_token_index_v1';
-const FOTO_KEY_PREFIX = 'forza_cache_foto_';
-const FICHA_KEY_PREFIX = 'forza_cache_ficha_';
+const SOCIOS_CACHE_KEY = 'nitrix_cache_socios_v1';
+const PAGOS_CACHE_KEY = 'nitrix_cache_pagos_v1';
+const ACCESOS_CACHE_KEY = 'nitrix_cache_accesos_v1';
+const FOTO_TOKEN_INDEX_KEY = 'nitrix_cache_foto_token_index_v1';
+const FOTO_KEY_PREFIX = 'nitrix_cache_foto_';
+const FICHA_KEY_PREFIX = 'nitrix_cache_ficha_';
+const GYM_SETTINGS_KEY = 'nitrix_gym_settings_v1';
+
+export const DEFAULT_CUOTA_ESTANDAR = 31000;
 
 // In-memory mirrors for zero-latency reads even if localStorage quota is tight
 const memoryFotoById = new Map<string, string>();
@@ -28,6 +32,41 @@ function safeSetStorage(key: string, value: string): boolean {
   }
 }
 
+export function loadGymSettings(): GymSettings {
+  const raw = safeGetStorage(GYM_SETTINGS_KEY);
+  if (!raw) {
+    return { cuotaEstandar: DEFAULT_CUOTA_ESTANDAR, logoUrl: null };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<GymSettings>;
+    const cuota =
+      typeof parsed.cuotaEstandar === 'number' &&
+      Number.isFinite(parsed.cuotaEstandar) &&
+      parsed.cuotaEstandar >= 0
+        ? parsed.cuotaEstandar
+        : DEFAULT_CUOTA_ESTANDAR;
+    const logoUrl =
+      typeof parsed.logoUrl === 'string' && parsed.logoUrl.length > 0
+        ? parsed.logoUrl
+        : null;
+    return { cuotaEstandar: cuota, logoUrl };
+  } catch {
+    return { cuotaEstandar: DEFAULT_CUOTA_ESTANDAR, logoUrl: null };
+  }
+}
+
+export function saveGymSettings(settings: GymSettings): GymSettings {
+  const normalized: GymSettings = {
+    cuotaEstandar:
+      Number.isFinite(settings.cuotaEstandar) && settings.cuotaEstandar >= 0
+        ? Math.round(settings.cuotaEstandar)
+        : DEFAULT_CUOTA_ESTANDAR,
+    logoUrl: settings.logoUrl || null,
+  };
+  safeSetStorage(GYM_SETTINGS_KEY, JSON.stringify(normalized));
+  return normalized;
+}
+
 export function saveCachedSocios(socios: Socio[]): void {
   safeSetStorage(SOCIOS_CACHE_KEY, JSON.stringify(socios));
 }
@@ -38,6 +77,21 @@ export function loadCachedSocios(): Socio[] {
   try {
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as Socio[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedPagos(pagos: Pago[]): void {
+  safeSetStorage(PAGOS_CACHE_KEY, JSON.stringify(pagos.slice(0, 500)));
+}
+
+export function loadCachedPagos(): Pago[] {
+  const raw = safeGetStorage(PAGOS_CACHE_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as Pago[]) : [];
   } catch {
     return [];
   }

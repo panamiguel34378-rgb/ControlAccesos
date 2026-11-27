@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'Forza Gym — Gestión y Control de Accesos',
-          short_name: 'ForzaGym',
-          description: 'PWA de gestión integral para gimnasio: control de accesos híbrido QR, caja diaria y campañas de WhatsApp.',
+          name: 'Nitrix — Gestión y Control de Accesos',
+          short_name: 'Nitrix',
+          description: 'PWA de gestión integral para gimnasio Nitrix: control de accesos híbrido QR, caja diaria y campañas de WhatsApp.',
           theme_color: '#09090b',
           background_color: '#09090b',
           display: 'standalone',

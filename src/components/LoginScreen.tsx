@@ -1,18 +1,21 @@
 import React, { useState } from 'react';
-import { Dumbbell, Lock, Mail, ArrowRight, AlertCircle } from 'lucide-react';
+import { Lock, Mail, ArrowRight, AlertCircle } from 'lucide-react';
 import { isSupabaseConfigured } from '../services/supabaseClient';
 import { signInAdmin } from '../services/gymRepository';
+import { loadGymSettings } from '../services/localCache';
 import { AdminSession } from '../types/gym';
+import { NitrixLogo } from './NitrixLogo';
 
 interface LoginScreenProps {
   onSuccess: (session: AdminSession) => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
-  const [email, setEmail] = useState(isSupabaseConfigured ? '' : 'recepcion@forzagym.com');
+  const [email, setEmail] = useState(isSupabaseConfigured ? '' : 'recepcion@nitrix.com');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const settings = loadGymSettings();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -42,7 +45,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
     setError(null);
     setLoading(true);
     try {
-      const { session } = await signInAdmin('recepcion@forzagym.local', '');
+      const { session } = await signInAdmin('recepcion@nitrix.local', '');
       if (session) onSuccess(session);
     } finally {
       setLoading(false);
@@ -53,12 +56,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
     <main className="flex min-h-screen flex-col items-center justify-center bg-zinc-950 px-4 py-10">
       <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 sm:p-8">
         <div className="flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
-            <Dumbbell className="h-6 w-6" />
-          </div>
+          <NitrixLogo logoUrl={settings.logoUrl} sizeClass="h-11 w-11" />
           <div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-zinc-100">
-              Forza Gym
+              Nitrix
             </h1>
             <p className="text-xs text-zinc-400">Acceso Administración</p>
           </div>
@@ -77,7 +78,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
                 autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="admin@tugimnasio.com"
+                placeholder="admin@nitrix.com"
                 className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-10 pr-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
               />
             </div>
@@ -124,7 +125,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
         {!isSupabaseConfigured && (
           <div className="mt-6 border-t border-zinc-800 pt-5">
             <p className="text-xs leading-relaxed text-zinc-400">
-              Supabase no configurado en variables de entorno. Podés probar todas las vistas con el padrón local de 480 socios.
+              Supabase no configurado en variables de entorno. Podés operar el panel con el padrón local de 480 socios.
             </p>
             <button
               type="button"
@@ -132,7 +133,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
               disabled={loading}
               className="mt-3 flex min-h-[44px] w-full items-center justify-center rounded-lg border border-zinc-700 bg-zinc-950 px-4 py-2.5 text-xs font-semibold text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white"
             >
-              Ingresar en Modo Demo (Sin Supabase)
+              Ingresar en Modo Local (Sin Supabase)
             </button>
           </div>
         )}

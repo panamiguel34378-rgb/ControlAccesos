@@ -1,7 +1,9 @@
-import React, { useDeferredValue, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Banknote,
+  BarChart3,
+  Calendar,
   Camera,
   Check,
   CheckCircle2,
@@ -18,8 +20,10 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  TrendingUp,
   Upload,
   User,
+  UserCheck,
   UserPlus,
   Users,
   X,
@@ -27,7 +31,7 @@ import {
 } from 'lucide-react';
 import { getFichaSignedUrl, resolveSocioPhotoUrl } from '../services/gymRepository';
 import { loadCachedSocioPhoto } from '../services/localCache';
-import { MetodoPago, Pago, Socio } from '../types/gym';
+import { Acceso, MetodoPago, Pago, Socio } from '../types/gym';
 import {
   addDaysISO,
   buildWhatsAppUrl,
@@ -37,9 +41,12 @@ import {
   getSocioStatus,
   getTodayISO,
   isSameLocalDay,
+  isSameLocalMonth,
+  isValidISODate,
   normalizeSearchText,
   sanitizeNombre,
   sanitizePhone,
+  toLocalISODate,
 } from '../utils/dates';
 import {
   CompressedImageResult,
@@ -49,11 +56,11 @@ import {
 
 type StatusFilter = 'todos' | 'activos' | 'por_vencer' | 'vencidos';
 
-const MONTO_PRESETS = [31000, 25000, 18000] as const;
-
 interface ReceptionViewProps {
   socios: Socio[];
   pagos: Pago[];
+  accesos: Acceso[];
+  cuotaEstandar: number;
   loading: boolean;
   showNewModal: boolean;
   onOpenNewModal: () => void;
@@ -63,6 +70,8 @@ interface ReceptionViewProps {
     telefono: string;
     monto: number;
     metodo: MetodoPago;
+    fechaVencimiento?: string;
+    registrarPagoHoy?: boolean;
     fichaBlob?: Blob | null;
     fichaDataUrl?: string | null;
     fotoBlob?: Blob | null;
@@ -72,6 +81,7 @@ interface ReceptionViewProps {
     socio: Socio;
     monto: number;
     metodo: MetodoPago;
+    fechaVencimiento?: string;
   }) => Promise<void>;
   onUploadFicha: (input: {
     socio: Socio;
@@ -132,6 +142,8 @@ const SocioMiniAvatar: React.FC<{
 export const ReceptionView: React.FC<ReceptionViewProps> = ({
   socios,
   pagos,
+  accesos,
+  cuotaEstandar,
   loading,
   showNewModal,
   onOpenNewModal,
@@ -147,11 +159,15 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [showCajaMovements, setShowCajaMovements] = useState(false);
 
+  const today = getTodayISO();
+
   // New Member Form State
   const [newNombre, setNewNombre] = useState('');
   const [newTelefono, setNewTelefono] = useState('54911');
-  const [newMonto, setNewMonto] = useState('31000');
+  const [newMonto, setNewMonto] = useState(String(cuotaEstandar));
   const [newMetodo, setNewMetodo] = useState<MetodoPago>('Efectivo');
+  const [newFechaVencimiento, setNewFechaVencimiento] = useState(() => addDaysISO(today, 30));
+  const [newRegistrarPago, setNewRegistrarPago] = useState(true);
   const [newFoto, setNewFoto] = useState<CompressedImageResult | null>(null);
   const [newFotoCompressing, setNewFotoCompressing] = useState(false);
   const [newFicha, setNewFicha] = useState<CompressedImageResult | null>(null);
@@ -161,10 +177,21 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
   // Renew Modal State
   const [renewTarget, setRenewTarget] = useState<Socio | null>(null);
-  const [renewMonto, setRenewMonto] = useState('31000');
+  const [renewMonto, setRenewMonto] = useState(String(cuotaEstandar));
   const [renewMetodo, setRenewMetodo] = useState<MetodoPago>('Transferencia');
+  const [renewFechaVencimiento, setRenewFechaVencimiento] = useState('');
   const [renewSubmitting, setRenewSubmitting] = useState(false);
   const [renewError, setRenewError] = useState<string | null>(null);
+
+  // Sync defaults when opening Nuevo Socio modal
+  useEffect(() => {
+    if (showNewModal) {
+      setNewMonto(String(cuotaEstandar));
+      setNewFechaVencimiento(addDaysISO(getTodayISO(), 30));
+      setNewRegistrarPago(true);
+      setNewError(null);
+    }
+  }, [showNewModal, cuotaEstandar]);
 
   // Row Ficha Upload / Viewer State
   const rowFichaInputRef = useRef<HTMLInputElement | null>(null);
@@ -191,15 +218,13 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const [actionToast, setActionToast] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const today = getTodayISO();
-
   const socioNameMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const s of socios) map.set(s.id, s.nombre);
     return map;
   }, [socios]);
 
-  const { summary, pagosHoy } = useMemo(() => {
+  const { summary, pagosHoy, cashMetrics } = useMemo(() => {
     let activos = 0;
     let porVencer = 0;
     let vencidos = 0;
@@ -211,34 +236,101 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       if (dias < 0) vencidos++;
     }
 
+    const ingresosHoyCount = accesos.filter(
+      (a) => a.permitido && isSameLocalDay(a.fecha_acceso, today)
+    ).length;
+
     let efectivoHoy = 0;
     let transferenciaHoy = 0;
     const todayList: Pago[] = [];
 
+    let efectivoMes = 0;
+    let transferenciaMes = 0;
+    let pagosMesCount = 0;
+
+    const now = new Date();
+    const dailyTotalsMap = new Map<string, { total: number; count: number }>();
+    const last7DaysMeta: Array<{ iso: string; label: string }> = [];
+    for (let offset = 6; offset >= 0; offset--) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset);
+      const iso = toLocalISODate(d);
+      const label =
+        offset === 0
+          ? 'Hoy'
+          : d
+              .toLocaleDateString('es-AR', { weekday: 'short', day: 'numeric' })
+              .replace('.', '');
+      last7DaysMeta.push({ iso, label });
+      dailyTotalsMap.set(iso, { total: 0, count: 0 });
+    }
+
     for (const p of pagos) {
+      const amount = Number(p.monto) || 0;
       if (isSameLocalDay(p.fecha_pago, today)) {
         todayList.push(p);
         if (p.metodo === 'Efectivo') {
-          efectivoHoy += Number(p.monto);
+          efectivoHoy += amount;
         } else {
-          transferenciaHoy += Number(p.monto);
+          transferenciaHoy += amount;
         }
       }
+
+      if (isSameLocalMonth(p.fecha_pago, now)) {
+        pagosMesCount++;
+        if (p.metodo === 'Efectivo') {
+          efectivoMes += amount;
+        } else {
+          transferenciaMes += amount;
+        }
+      }
+
+      const dayIso = toLocalISODate(new Date(p.fecha_pago));
+      const dayBucket = dailyTotalsMap.get(dayIso);
+      if (dayBucket) {
+        dayBucket.total += amount;
+        dayBucket.count += 1;
+      }
     }
+
+    const totalMes = efectivoMes + transferenciaMes;
+    const ticketPromedioMes =
+      pagosMesCount > 0 ? Math.round(totalMes / pagosMesCount) : 0;
+
+    const last7Days = last7DaysMeta.map((d) => {
+      const bucket = dailyTotalsMap.get(d.iso) || { total: 0, count: 0 };
+      return {
+        iso: d.iso,
+        label: d.label,
+        total: bucket.total,
+        count: bucket.count,
+      };
+    });
+    const maxDayTotal = Math.max(1, ...last7Days.map((d) => d.total));
 
     return {
       summary: {
         activos,
         porVencer,
         vencidos,
+        ingresosHoyCount,
         totalCajaHoy: efectivoHoy + transferenciaHoy,
         efectivoHoy,
         transferenciaHoy,
         pagosHoyCount: todayList.length,
       },
       pagosHoy: todayList,
+      cashMetrics: {
+        totalMes,
+        efectivoMes,
+        transferenciaMes,
+        pagosMesCount,
+        ticketPromedioMes,
+        last7Days,
+        maxDayTotal,
+        monthLabel: now.toLocaleDateString('es-AR', { month: 'long', year: 'numeric' }),
+      },
     };
-  }, [socios, pagos, today]);
+  }, [socios, pagos, accesos, today]);
 
   const filteredSocios = useMemo(() => {
     const q = normalizeSearchText(deferredQuery);
@@ -335,7 +427,14 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       setNewError('Ingresá un teléfono válido entre 10 y 15 dígitos (ej. 5491155443322).');
       return;
     }
-    if (!Number.isFinite(montoNum) || montoNum < 0 || montoNum > 10_000_000) {
+    if (!isValidISODate(newFechaVencimiento)) {
+      setNewError('Seleccioná una fecha de vencimiento válida.');
+      return;
+    }
+    if (
+      newRegistrarPago &&
+      (!Number.isFinite(montoNum) || montoNum < 0 || montoNum > 10_000_000)
+    ) {
       setNewError('Ingresá un monto válido entre 0 y 10.000.000.');
       return;
     }
@@ -345,8 +444,10 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       await onCreateSocio({
         nombre: cleanNombre,
         telefono: cleanPhone,
-        monto: montoNum,
+        monto: newRegistrarPago ? montoNum : 0,
         metodo: newMetodo,
+        fechaVencimiento: newFechaVencimiento,
+        registrarPagoHoy: newRegistrarPago,
         fichaBlob: newFicha?.blob || null,
         fichaDataUrl: newFicha?.dataUrl || null,
         fotoBlob: newFoto?.blob || null,
@@ -354,8 +455,10 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       });
       setNewNombre('');
       setNewTelefono('54911');
-      setNewMonto('31000');
+      setNewMonto(String(cuotaEstandar));
       setNewMetodo('Efectivo');
+      setNewFechaVencimiento(addDaysISO(getTodayISO(), 30));
+      setNewRegistrarPago(true);
       setNewFoto(null);
       setNewFicha(null);
       onCloseNewModal();
@@ -367,9 +470,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   };
 
   const openRenewModal = (socio: Socio) => {
+    const baseDate = socio.fecha_vencimiento >= today ? socio.fecha_vencimiento : today;
     setRenewTarget(socio);
-    setRenewMonto('31000');
+    setRenewMonto(String(cuotaEstandar));
     setRenewMetodo('Transferencia');
+    setRenewFechaVencimiento(addDaysISO(baseDate, 30));
     setRenewError(null);
   };
 
@@ -383,6 +488,10 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       setRenewError('Ingresá un monto válido entre 0 y 10.000.000.');
       return;
     }
+    if (!isValidISODate(renewFechaVencimiento)) {
+      setRenewError('Seleccioná una fecha de vencimiento válida.');
+      return;
+    }
 
     setRenewSubmitting(true);
     try {
@@ -390,6 +499,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         socio: renewTarget,
         monto: montoNum,
         metodo: renewMetodo,
+        fechaVencimiento: renewFechaVencimiento,
       });
       setRenewTarget(null);
     } catch (err) {
@@ -404,7 +514,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
   const getWhatsAppQrLink = (socio: Socio) => {
     const carnetUrl = getCarnetUrl(socio);
-    const msg = `¡Hola ${socio.nombre}! Bienvenido/a a Forza Gym. Acá tenés el enlace directo a tu Carnet Digital con tu QR de acceso (vencimiento ${formatDateAR(
+    const msg = `¡Hola ${socio.nombre}! Bienvenido/a a Nitrix. Acá tenés el enlace directo a tu Carnet Digital con tu QR de acceso (vencimiento ${formatDateAR(
       socio.fecha_vencimiento
     )}): ${carnetUrl}`;
     return buildWhatsAppUrl(socio.telefono, msg);
@@ -593,7 +703,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       )}
 
       {/* Top KPI Summary Cards */}
-      <section aria-label="Resumen de recepción" className="grid grid-cols-1 gap-4 md:grid-cols-3">
+      <section aria-label="Resumen de recepción" className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-400">Socios Activos</span>
@@ -632,11 +742,25 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
         <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
           <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-400">Ingresos de Hoy</span>
+            <UserCheck className="h-4 w-4 text-emerald-400" />
+          </div>
+          <div className="mt-2 flex items-baseline gap-2.5">
+            <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
+              {loading ? '—' : summary.ingresosHoyCount}
+            </span>
+            <span className="text-xs text-zinc-400">accesos</span>
+          </div>
+          <p className="mt-2 text-xs text-zinc-500">Entradas habilitadas hoy en puerta</p>
+        </div>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+          <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-400">Caja de Hoy</span>
             <Banknote className="h-4 w-4 text-emerald-400" />
           </div>
           <div className="mt-2 flex items-baseline justify-between gap-2">
-            <span className="font-mono text-3xl font-bold text-emerald-400 tabular-nums">
+            <span className="font-mono text-2xl font-bold text-emerald-400 tabular-nums sm:text-3xl">
               {loading ? '—' : formatARS(summary.totalCajaHoy)}
             </span>
             <span className="text-xs text-zinc-400 tabular-nums">
@@ -644,23 +768,163 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
             </span>
           </div>
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-300 tabular-nums">
-              <span>Efectivo: <strong className="font-mono text-zinc-100">{formatARS(summary.efectivoHoy)}</strong></span>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-zinc-300 tabular-nums">
+              <span>Ef: <strong className="font-mono text-zinc-100">{formatARS(summary.efectivoHoy)}</strong></span>
               <span aria-hidden="true" className="text-zinc-600">·</span>
-              <span>Transferencia: <strong className="font-mono text-zinc-100">{formatARS(summary.transferenciaHoy)}</strong></span>
+              <span>Tr: <strong className="font-mono text-zinc-100">{formatARS(summary.transferenciaHoy)}</strong></span>
             </div>
             <button
               type="button"
               onClick={() => setShowCajaMovements((prev) => !prev)}
               className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:underline"
             >
-              <span>{showCajaMovements ? 'Ocultar detalle' : 'Ver detalle'}</span>
+              <span>{showCajaMovements ? 'Ocultar' : 'Detalle'}</span>
               {showCajaMovements ? (
                 <ChevronUp className="h-3.5 w-3.5" />
               ) : (
                 <ChevronDown className="h-3.5 w-3.5" />
               )}
             </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Key Cash & Collections Metrics Panel */}
+      <section
+        aria-label="Métricas clave de caja y cobros"
+        className="grid grid-cols-1 gap-4 lg:grid-cols-12"
+      >
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:col-span-5 lg:grid-cols-1">
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-400 capitalize">
+                Ingresos de {cashMetrics.monthLabel}
+              </span>
+              <TrendingUp className="h-4 w-4 text-emerald-400" />
+            </div>
+            <div className="mt-2 flex items-baseline justify-between gap-2">
+              <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
+                {loading ? '—' : formatARS(cashMetrics.totalMes)}
+              </span>
+              <span className="text-xs text-zinc-400 tabular-nums">
+                {cashMetrics.pagosMesCount} cuotas cobradas
+              </span>
+            </div>
+
+            {/* Efectivo vs Transferencia monthly comparison bar */}
+            {(() => {
+              const total = cashMetrics.totalMes || 1;
+              const efPct =
+                cashMetrics.totalMes > 0
+                  ? Math.round((cashMetrics.efectivoMes / total) * 100)
+                  : 0;
+              const trPct = cashMetrics.totalMes > 0 ? 100 - efPct : 0;
+              return (
+                <div className="mt-3 space-y-1.5">
+                  <div className="flex h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                    <div
+                      style={{ width: `${efPct}%` }}
+                      className="bg-emerald-400 transition-all"
+                      title={`Efectivo ${efPct}%`}
+                    />
+                    <div
+                      style={{ width: `${trPct}%` }}
+                      className="bg-sky-400 transition-all"
+                      title={`Transferencia ${trPct}%`}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400 tabular-nums">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                      Efectivo: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.efectivoMes)}</strong> ({efPct}%)
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-sky-400" />
+                      Transf.: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.transferenciaMes)}</strong> ({trPct}%)
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-400">
+                Ticket Promedio del Mes
+              </span>
+              <CreditCard className="h-4 w-4 text-emerald-400" />
+            </div>
+            <div className="mt-2 flex items-baseline justify-between gap-2">
+              <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
+                {loading ? '—' : formatARS(cashMetrics.ticketPromedioMes)}
+              </span>
+              <span className="text-xs text-zinc-400 tabular-nums">
+                por cuota cobrada
+              </span>
+            </div>
+            <p className="mt-2 text-xs text-zinc-500 tabular-nums">
+              Cuota estándar configurada: <strong className="font-mono text-zinc-300">{formatARS(cuotaEstandar)}</strong>
+            </p>
+          </div>
+        </div>
+
+        {/* 7-day collections comparison chart */}
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5 lg:col-span-7">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="h-4 w-4 text-emerald-400" />
+              <h2 className="font-display text-xl font-bold text-zinc-100">
+                Recaudación Últimos 7 Días
+              </h2>
+            </div>
+            <span className="font-mono text-xs text-zinc-400 tabular-nums">
+              Hoy: {formatARS(summary.totalCajaHoy)}
+            </span>
+          </div>
+
+          <div
+            className="mt-5 flex h-44 items-end gap-2 sm:gap-3"
+            role="img"
+            aria-label="Gráfico comparativo de cobros en los últimos 7 días"
+          >
+            {cashMetrics.last7Days.map((day, idx) => {
+              const heightPct =
+                day.total > 0
+                  ? Math.max(10, Math.round((day.total / cashMetrics.maxDayTotal) * 100))
+                  : 4;
+              const isToday = idx === cashMetrics.last7Days.length - 1;
+              return (
+                <div
+                  key={day.iso}
+                  className="group flex h-full flex-1 flex-col items-center justify-end gap-1.5"
+                >
+                  <span className="font-mono text-[10px] text-zinc-400 tabular-nums">
+                    {day.total > 0 ? `$${Math.round(day.total / 1000)}k` : '$0'}
+                  </span>
+                  <div className="flex w-full flex-1 items-end">
+                    <div
+                      style={{ height: `${heightPct}%` }}
+                      title={`${day.label}: ${formatARS(day.total)} (${day.count} cobros)`}
+                      className={`w-full rounded-t transition-colors ${
+                        isToday
+                          ? 'bg-emerald-400'
+                          : day.total > 0
+                          ? 'bg-emerald-500/45 group-hover:bg-emerald-500/75'
+                          : 'bg-zinc-800'
+                      }`}
+                    />
+                  </div>
+                  <span
+                    className={`text-[11px] capitalize tabular-nums ${
+                      isToday ? 'font-semibold text-emerald-400' : 'text-zinc-500'
+                    }`}
+                  >
+                    {day.label}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </div>
       </section>
@@ -1224,67 +1488,107 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 />
               </div>
 
+              {/* Editable Expiration Date */}
               <div>
-                <label htmlFor="new-monto" className="block text-xs font-medium text-zinc-300">
-                  Monto ($)
+                <label htmlFor="new-vencimiento" className="block text-xs font-medium text-zinc-300">
+                  Fecha de vencimiento
                 </label>
-                <input
-                  id="new-monto"
-                  type="number"
-                  min="0"
-                  step="500"
-                  required
-                  value={newMonto}
-                  onChange={(e) => setNewMonto(e.target.value)}
-                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
-                />
-                <div className="mt-2 grid grid-cols-3 gap-2">
-                  {MONTO_PRESETS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setNewMonto(String(preset))}
-                      className={`min-h-[38px] rounded-lg border font-mono text-xs font-semibold transition-colors tabular-nums ${
-                        Number(newMonto) === preset
-                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
-                          : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-600'
-                      }`}
-                    >
-                      {formatARS(preset)}
-                    </button>
-                  ))}
+                <div className="relative mt-1.5">
+                  <Calendar className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    id="new-vencimiento"
+                    type="date"
+                    required
+                    value={newFechaVencimiento}
+                    onChange={(e) => setNewFechaVencimiento(e.target.value)}
+                    className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-10 pr-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
+                  />
+                </div>
+                <p className="mt-1 text-xs text-zinc-500">
+                  Por defecto +30 días ({formatDateAR(addDaysISO(today, 30))}). Podés editarla para migraciones o ajustar el día de corte.
+                </p>
+              </div>
+
+              {/* Payment Mode Toggle: Charge today vs Migration without charging */}
+              <div>
+                <span className="block text-xs font-medium text-zinc-300">
+                  Registro en caja
+                </span>
+                <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewRegistrarPago(true)}
+                    className={`flex min-h-[44px] items-center justify-center rounded-lg border px-3 text-xs font-semibold transition-colors ${
+                      newRegistrarPago
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                        : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Registrar cobro hoy
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewRegistrarPago(false)}
+                    className={`flex min-h-[44px] items-center justify-center rounded-lg border px-3 text-xs font-semibold transition-colors ${
+                      !newRegistrarPago
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                        : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Solo alta / migración sin cobrar hoy
+                  </button>
                 </div>
               </div>
 
-              <div>
-                <span className="block text-xs font-medium text-zinc-300">Método de pago</span>
-                <div className="mt-1.5 grid grid-cols-2 gap-2">
-                  {(['Efectivo', 'Transferencia'] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setNewMetodo(m)}
-                      className={`flex min-h-[44px] items-center justify-center gap-2 rounded-lg border text-xs font-semibold transition-colors ${
-                        newMetodo === m
-                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
-                          : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      {m === 'Efectivo' ? (
-                        <Banknote className="h-4 w-4" />
-                      ) : (
-                        <CreditCard className="h-4 w-4" />
-                      )}
-                      <span>{m}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              {newRegistrarPago && (
+                <>
+                  <div>
+                    <label htmlFor="new-monto" className="block text-xs font-medium text-zinc-300">
+                      Monto ($)
+                    </label>
+                    <input
+                      id="new-monto"
+                      type="number"
+                      min="0"
+                      step="500"
+                      required
+                      value={newMonto}
+                      onChange={(e) => setNewMonto(e.target.value)}
+                      className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
+                    />
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-medium text-zinc-300">Método de pago</span>
+                    <div className="mt-1.5 grid grid-cols-2 gap-2">
+                      {(['Efectivo', 'Transferencia'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setNewMetodo(m)}
+                          className={`flex min-h-[44px] items-center justify-center gap-2 rounded-lg border text-xs font-semibold transition-colors ${
+                            newMetodo === m
+                              ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                              : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {m === 'Efectivo' ? (
+                            <Banknote className="h-4 w-4" />
+                          ) : (
+                            <CreditCard className="h-4 w-4" />
+                          )}
+                          <span>{m}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
 
               {/* Optional Member Identity Photo */}
               <div>
                 <label htmlFor="new-foto" className="block text-xs font-medium text-zinc-300">
-                  Foto del Socio (opcional · control en Tótem)
+                  Foto del Socio (opcional · verificación en puerta)
                 </label>
 
                 {newFoto ? (
@@ -1404,9 +1708,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-xs text-zinc-400">
                 Vencimiento asignado:{' '}
                 <strong className="font-mono text-emerald-400 tabular-nums">
-                  {formatDateAR(addDaysISO(today, 30))}
-                </strong>{' '}
-                (+30 días)
+                  {isValidISODate(newFechaVencimiento) ? formatDateAR(newFechaVencimiento) : '—'}
+                </strong>
+                {!newRegistrarPago && (
+                  <span className="ml-2 text-amber-300">· Sin ingreso en caja de hoy</span>
+                )}
               </div>
 
               {newError && (
@@ -1428,7 +1734,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                   disabled={newSubmitting || newFichaCompressing || newFotoCompressing}
                   className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
                 >
-                  {newSubmitting ? 'Guardando...' : 'Crear y Cobrar'}
+                  {newSubmitting
+                    ? 'Guardando...'
+                    : newRegistrarPago
+                    ? 'Crear y Cobrar'
+                    : 'Dar de Alta sin Cobro'}
                 </button>
               </div>
             </form>
@@ -1447,7 +1757,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
           <div className="w-full max-w-md rounded-t-2xl border border-zinc-800 bg-zinc-900 p-6 sm:rounded-2xl">
             <div className="flex items-center justify-between">
               <h2 id="renew-member-title" className="font-display text-2xl font-bold text-zinc-100">
-                Renovar Cuota (+30 días)
+                Renovar Cuota
               </h2>
               <button
                 type="button"
@@ -1463,11 +1773,32 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               <p className="text-sm font-semibold text-zinc-100">{renewTarget.nombre}</p>
               <p className="mt-1 font-mono text-xs text-zinc-400 tabular-nums">
                 Vencimiento actual: {formatDateAR(renewTarget.fecha_vencimiento)} → Nuevo:{' '}
-                <strong className="text-emerald-400">{formatDateAR(renewPreviewDate)}</strong>
+                <strong className="text-emerald-400">
+                  {isValidISODate(renewFechaVencimiento)
+                    ? formatDateAR(renewFechaVencimiento)
+                    : formatDateAR(renewPreviewDate)}
+                </strong>
               </p>
             </div>
 
             <form onSubmit={handleRenewSubmit} className="mt-4 space-y-4">
+              <div>
+                <label htmlFor="renew-vencimiento" className="block text-xs font-medium text-zinc-300">
+                  Nueva fecha de vencimiento
+                </label>
+                <div className="relative mt-1.5">
+                  <Calendar className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    id="renew-vencimiento"
+                    type="date"
+                    required
+                    value={renewFechaVencimiento}
+                    onChange={(e) => setRenewFechaVencimiento(e.target.value)}
+                    className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-10 pr-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label htmlFor="renew-monto" className="block text-xs font-medium text-zinc-300">
                   Monto de renovación ($)
@@ -1482,22 +1813,6 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                   onChange={(e) => setRenewMonto(e.target.value)}
                   className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
                 />
-                <div className="mt-2 grid grid-cols-3 gap-2">
-                  {MONTO_PRESETS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setRenewMonto(String(preset))}
-                      className={`min-h-[38px] rounded-lg border font-mono text-xs font-semibold transition-colors tabular-nums ${
-                        Number(renewMonto) === preset
-                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
-                          : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-600'
-                      }`}
-                    >
-                      {formatARS(preset)}
-                    </button>
-                  ))}
-                </div>
               </div>
 
               <div>
@@ -1640,7 +1955,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 Foto de Identidad · {fotoViewer.socio.nombre}
               </h2>
               <p className="font-mono text-xs text-zinc-400">
-                Verificación visual en Tótem (máx. 600px)
+                Verificación visual en Control de Acceso (máx. 600px)
               </p>
             </div>
 

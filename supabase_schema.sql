@@ -1,4 +1,4 @@
--- Esquema SQL completo para Supabase (Forza Gym)
+-- Esquema SQL completo para Supabase (Nitrix)
 -- Ejecutar en el SQL Editor de tu proyecto Supabase
 
 create extension if not exists "pgcrypto";
@@ -32,7 +32,7 @@ create table if not exists public.pagos (
 
 create index if not exists idx_pagos_fecha_pago on public.pagos (fecha_pago desc);
 
--- 3. Tabla de Accesos (Tótem)
+-- 3. Tabla de Accesos (Control de Acceso)
 create table if not exists public.accesos (
   id uuid primary key default gen_random_uuid(),
   socio_id uuid references public.socios(id) on delete set null,
@@ -99,7 +99,7 @@ security definer
 set search_path = public
 as $$
   select
-    'Forza Gym'::text as gym_nombre,
+    'Nitrix'::text as gym_nombre,
     s.nombre,
     s.fecha_vencimiento,
     s.qr_token,
@@ -132,7 +132,7 @@ create policy "Admin autenticado actualiza fichas medicas"
   to authenticated
   using (bucket_id = 'fichas-medicas');
 
--- 7. Storage privado para Fotos de Socios (identidad en Tótem)
+-- 7. Storage privado para Fotos de Socios (identidad en Control de Acceso)
 insert into storage.buckets (id, name, public)
 values ('fotos-socios', 'fotos-socios', false)
 on conflict (id) do nothing;

@@ -12,6 +12,7 @@ import {
   diffDaysFromToday,
   getTodayISO,
   isSameLocalDay,
+  isValidISODate,
   sanitizeNombre,
   sanitizePhone,
   sanitizeQrToken,
@@ -20,16 +21,18 @@ import {
   appendCachedAcceso,
   loadCachedAccesos,
   loadCachedFicha,
+  loadCachedPagos,
   loadCachedSocioPhoto,
   loadCachedSocios,
   saveCachedAccesos,
   saveCachedFicha,
+  saveCachedPagos,
   saveCachedSocioPhoto,
   saveCachedSocios,
 } from './localCache';
 import { isSupabaseConfigured, supabase } from './supabaseClient';
 
-const DEMO_SESSION_KEY = 'forza_gym_demo_session';
+const DEMO_SESSION_KEY = 'nitrix_demo_session';
 const FICHAS_BUCKET = 'fichas-medicas';
 const FOTOS_BUCKET = 'fotos-socios';
 const SIGNED_URL_TTL_SECONDS = 60;
@@ -44,15 +47,19 @@ let memoryStore: {
 function getMemoryStore() {
   if (!memoryStore) {
     const cachedSocios = loadCachedSocios();
+    const cachedPagos = loadCachedPagos();
     const cachedAccesos = loadCachedAccesos();
     const seed = createMockGymData();
     memoryStore = {
       socios: cachedSocios.length > 0 ? cachedSocios : seed.socios,
-      pagos: seed.pagos,
+      pagos: cachedPagos.length > 0 ? cachedPagos : seed.pagos,
       accesos: cachedAccesos.length > 0 ? cachedAccesos : seed.accesos,
     };
     if (cachedSocios.length === 0) {
       saveCachedSocios(memoryStore.socios);
+    }
+    if (cachedPagos.length === 0) {
+      saveCachedPagos(memoryStore.pagos);
     }
     if (cachedAccesos.length === 0) {
       saveCachedAccesos(memoryStore.accesos);
@@ -86,7 +93,7 @@ export async function getActiveSession(): Promise<AdminSession | null> {
       if (error || !data.session?.user) return null;
       return {
         userId: data.session.user.id,
-        email: data.session.user.email || 'admin@forzagym.com',
+        email: data.session.user.email || 'admin@nitrix.com',
         mode: 'supabase',
       };
     } catch {
@@ -131,7 +138,7 @@ export async function signInAdmin(
 
   const demoSession: AdminSession = {
     userId: 'demo-admin',
-    email: cleanEmail || 'recepcion@forzagym.local',
+    email: cleanEmail || 'recepcion@nitrix.local',
     mode: 'demo',
   };
   try {
@@ -162,12 +169,16 @@ export async function fetchGymDashboardData(): Promise<{
 }> {
   if (isSupabaseConfigured && supabase) {
     try {
-      const since14Days = new Date(Date.now() - 14 * 86400000).toISOString();
+      const now = new Date();
+      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+      const days30Ago = new Date(Date.now() - 30 * 86400000);
+      const pagosSince = (startOfMonth < days30Ago ? startOfMonth : days30Ago).toISOString();
+      const accesosSince = new Date(Date.now() - 14 * 86400000).toISOString();
 
       const [sociosRes, pagosRes, accesosRes] = await Promise.all([
         supabase.from('socios').select('*').order('created_at', { ascending: false }),
-        supabase.from('pagos').select('*').gte('fecha_pago', since14Days).order('fecha_pago', { ascending: false }),
-        supabase.from('accesos').select('*').gte('fecha_acceso', since14Days).order('fecha_acceso', { ascending: false }),
+        supabase.from('pagos').select('*').gte('fecha_pago', pagosSince).order('fecha_pago', { ascending: false }),
+        supabase.from('accesos').select('*').gte('fecha_acceso', accesosSince).order('fecha_acceso', { ascending: false }),
       ]);
 
       if (sociosRes.error) throw new Error(sociosRes.error.message);
@@ -182,6 +193,7 @@ export async function fetchGymDashboardData(): Promise<{
         };
       });
 
+      const pagos = (pagosRes.data || []) as Pago[];
       const socioMap = new Map(socios.map((s) => [s.id, s.nombre]));
       const accesos = ((accesosRes.data || []) as Acceso[]).map((a) => ({
         ...a,
@@ -189,21 +201,23 @@ export async function fetchGymDashboardData(): Promise<{
       }));
 
       saveCachedSocios(socios);
+      saveCachedPagos(pagos);
       saveCachedAccesos(accesos);
 
       return {
         socios,
-        pagos: (pagosRes.data || []) as Pago[],
+        pagos,
         accesos,
       };
     } catch (err) {
       // Fallback gracefully to localStorage backup cache when Supabase fails/times out
       const cachedSocios = loadCachedSocios();
+      const cachedPagos = loadCachedPagos();
       const cachedAccesos = loadCachedAccesos();
       if (cachedSocios.length > 0) {
         return {
           socios: cachedSocios,
-          pagos: [],
+          pagos: cachedPagos,
           accesos: cachedAccesos,
           fromCache: true,
         };
@@ -266,25 +280,36 @@ export async function createSocioWithPayment(input: {
   telefono: string;
   monto: number;
   metodo: MetodoPago;
+  fechaVencimiento?: string;
+  registrarPagoHoy?: boolean;
   fichaBlob?: Blob | null;
   fichaDataUrl?: string | null;
   fotoBlob?: Blob | null;
   fotoDataUrl?: string | null;
-}): Promise<{ socio: Socio; pago: Pago }> {
+}): Promise<{ socio: Socio; pago: Pago | null }> {
   const cleanNombre = sanitizeNombre(input.nombre);
   const cleanTelefono = sanitizePhone(input.telefono);
+  const shouldChargeToday = input.registrarPagoHoy !== false;
+
   if (cleanNombre.length < 2) {
     throw new Error('El nombre debe tener al menos 2 caracteres.');
   }
   if (cleanTelefono.length < 10 || cleanTelefono.length > 15) {
     throw new Error('El teléfono debe tener entre 10 y 15 dígitos.');
   }
-  if (!Number.isFinite(input.monto) || input.monto < 0 || input.monto > 10_000_000) {
+  if (
+    shouldChargeToday &&
+    (!Number.isFinite(input.monto) || input.monto < 0 || input.monto > 10_000_000)
+  ) {
     throw new Error('El monto ingresado está fuera de rango.');
   }
 
   const today = getTodayISO();
-  const fechaVencimiento = addDaysISO(today, 30);
+  const requestedVenc = input.fechaVencimiento?.trim();
+  if (requestedVenc && !isValidISODate(requestedVenc)) {
+    throw new Error('La fecha de vencimiento ingresada no es válida.');
+  }
+  const fechaVencimiento = requestedVenc || addDaysISO(today, 30);
   const qrToken = generateToken();
   const nowISO = new Date().toISOString();
 
@@ -366,19 +391,24 @@ export async function createSocioWithPayment(input: {
       }
     }
 
-    const { data: pagoData, error: pagoError } = await supabase
-      .from('pagos')
-      .insert({
-        socio_id: createdSocio.id,
-        monto: input.monto,
-        metodo: input.metodo,
-        fecha_pago: nowISO,
-      })
-      .select()
-      .single();
+    let createdPago: Pago | null = null;
+    if (shouldChargeToday) {
+      const { data: pagoData, error: pagoError } = await supabase
+        .from('pagos')
+        .insert({
+          socio_id: createdSocio.id,
+          monto: input.monto,
+          metodo: input.metodo,
+          fecha_pago: nowISO,
+        })
+        .select()
+        .single();
 
-    if (pagoError || !pagoData) {
-      throw new Error(pagoError?.message || 'Socio creado, pero falló el registro de pago');
+      if (pagoError || !pagoData) {
+        throw new Error(pagoError?.message || 'Socio creado, pero falló el registro de pago');
+      }
+      createdPago = pagoData as Pago;
+      saveCachedPagos([createdPago, ...loadCachedPagos()]);
     }
 
     const nextCache = [createdSocio, ...loadCachedSocios().filter((s) => s.id !== createdSocio.id)];
@@ -386,7 +416,7 @@ export async function createSocioWithPayment(input: {
 
     return {
       socio: createdSocio,
-      pago: pagoData as Pago,
+      pago: createdPago,
     };
   }
 
@@ -415,16 +445,21 @@ export async function createSocioWithPayment(input: {
     foto_url: fotoUrl,
     created_at: nowISO,
   };
-  const pago: Pago = {
-    id: `pago-${generateToken()}`,
-    socio_id: socio.id,
-    monto: input.monto,
-    metodo: input.metodo,
-    fecha_pago: nowISO,
-  };
+
+  let pago: Pago | null = null;
+  if (shouldChargeToday) {
+    pago = {
+      id: `pago-${generateToken()}`,
+      socio_id: socio.id,
+      monto: input.monto,
+      metodo: input.metodo,
+      fecha_pago: nowISO,
+    };
+    store.pagos = [pago, ...store.pagos];
+    saveCachedPagos(store.pagos);
+  }
 
   store.socios = [socio, ...store.socios];
-  store.pagos = [pago, ...store.pagos];
   saveCachedSocios(store.socios);
 
   return { socio, pago };
@@ -589,6 +624,7 @@ export async function renewSocioMembership(input: {
   socio: Socio;
   monto: number;
   metodo: MetodoPago;
+  fechaVencimiento?: string;
 }): Promise<{ socio: Socio; pago: Pago }> {
   if (!Number.isFinite(input.monto) || input.monto < 0 || input.monto > 10_000_000) {
     throw new Error('El monto de renovación está fuera de rango.');
@@ -597,7 +633,11 @@ export async function renewSocioMembership(input: {
   const today = getTodayISO();
   const baseDate =
     input.socio.fecha_vencimiento >= today ? input.socio.fecha_vencimiento : today;
-  const newFechaVencimiento = addDaysISO(baseDate, 30);
+  const requestedVenc = input.fechaVencimiento?.trim();
+  if (requestedVenc && !isValidISODate(requestedVenc)) {
+    throw new Error('La nueva fecha de vencimiento ingresada no es válida.');
+  }
+  const newFechaVencimiento = requestedVenc || addDaysISO(baseDate, 30);
   const nowISO = new Date().toISOString();
 
   if (isSupabaseConfigured && supabase) {
@@ -631,11 +671,13 @@ export async function renewSocioMembership(input: {
       ...(socioData as Socio),
       foto_url: (socioData as Socio).foto_url || input.socio.foto_url || null,
     };
+    const savedPago = pagoData as Pago;
     saveCachedSocios(loadCachedSocios().map((s) => (s.id === updated.id ? updated : s)));
+    saveCachedPagos([savedPago, ...loadCachedPagos()]);
 
     return {
       socio: updated,
-      pago: pagoData as Pago,
+      pago: savedPago,
     };
   }
 
@@ -655,6 +697,7 @@ export async function renewSocioMembership(input: {
     fecha_pago: nowISO,
   };
   store.pagos = [pago, ...store.pagos];
+  saveCachedPagos(store.pagos);
 
   return { socio: updatedSocio, pago };
 }
@@ -917,7 +960,7 @@ export async function fetchPublicCarnet(token: string): Promise<CarnetPublico | 
 
   const dias = diffDaysFromToday(socio.fecha_vencimiento);
   return {
-    gym_nombre: 'Forza Gym',
+    gym_nombre: 'Nitrix',
     nombre: socio.nombre,
     fecha_vencimiento: socio.fecha_vencimiento,
     qr_token: socio.qr_token,

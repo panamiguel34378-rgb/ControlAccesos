@@ -3,12 +3,15 @@ import {
   LogOut,
   Megaphone,
   QrCode,
+  Settings,
   UserPlus,
   Users,
 } from 'lucide-react';
 import { CampaignsView } from './components/CampaignsView';
 import { CarnetPublicView } from './components/CarnetPublicView';
+import { GymSettingsModal } from './components/GymSettingsModal';
 import { LoginScreen } from './components/LoginScreen';
+import { NitrixLogo } from './components/NitrixLogo';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReceptionView } from './components/ReceptionView';
@@ -24,11 +27,13 @@ import {
   uploadSocioFicha,
   uploadSocioPhoto,
 } from './services/gymRepository';
+import { loadGymSettings, saveGymSettings } from './services/localCache';
 import { supabase } from './services/supabaseClient';
 import {
   Acceso,
   AdminSession,
   AdminTab,
+  GymSettings,
   MetodoPago,
   Pago,
   Socio,
@@ -57,6 +62,9 @@ export default function App() {
   const [dataError, setDataError] = useState<string | null>(null);
   const [usingCacheFallback, setUsingCacheFallback] = useState(false);
   const [showNewModal, setShowNewModal] = useState(false);
+
+  const [gymSettings, setGymSettings] = useState<GymSettings>(() => loadGymSettings());
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
 
   useEffect(() => {
     const onPopState = () => setPathname(window.location.pathname);
@@ -87,7 +95,7 @@ export default function App() {
         if (sbSession?.user) {
           setSession({
             userId: sbSession.user.id,
-            email: sbSession.user.email || 'admin@forzagym.com',
+            email: sbSession.user.email || 'admin@nitrix.com',
             mode: 'supabase',
           });
         } else {
@@ -129,11 +137,18 @@ export default function App() {
     }
   }, [publicToken, session, loadData]);
 
+  const handleSaveSettings = (next: GymSettings) => {
+    const saved = saveGymSettings(next);
+    setGymSettings(saved);
+  };
+
   const handleCreateSocio = async (input: {
     nombre: string;
     telefono: string;
     monto: number;
     metodo: MetodoPago;
+    fechaVencimiento?: string;
+    registrarPagoHoy?: boolean;
     fichaBlob?: Blob | null;
     fichaDataUrl?: string | null;
     fotoBlob?: Blob | null;
@@ -141,7 +156,9 @@ export default function App() {
   }) => {
     const { socio, pago } = await createSocioWithPayment(input);
     setSocios((prev) => [socio, ...prev]);
-    setPagos((prev) => [pago, ...prev]);
+    if (pago) {
+      setPagos((prev) => [pago, ...prev]);
+    }
   };
 
   const handleUploadFicha = async (input: {
@@ -168,13 +185,14 @@ export default function App() {
     socio: Socio;
     monto: number;
     metodo: MetodoPago;
+    fechaVencimiento?: string;
   }) => {
     const { socio, pago } = await renewSocioMembership(input);
     setSocios((prev) => prev.map((s) => (s.id === socio.id ? socio : s)));
     setPagos((prev) => [pago, ...prev]);
   };
 
-  const handleEvaluateTotemScan = useCallback(
+  const handleEvaluateAccessScan = useCallback(
     async (rawToken: string) => {
       const result = await evaluateTotemScan(rawToken, socios, accesos);
       if (result.acceso) {
@@ -228,13 +246,14 @@ export default function App() {
       {/* Sticky Top Bar (Desktop 3-Zone Contract / Compact Mobile Header) */}
       <header className="sticky top-0 z-30 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur-md">
         <div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 md:h-16">
-          {/* Zone 1: Single-element Brand Wordmark */}
+          {/* Zone 1: Brand Wordmark + Logo */}
           <button
             type="button"
             onClick={() => setActiveTab('recepcion')}
-            className="font-display text-2xl font-bold tracking-wide text-zinc-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded"
+            className="flex items-center gap-2.5 rounded font-display text-2xl font-bold tracking-wide text-zinc-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
           >
-            Forza Gym
+            <NitrixLogo logoUrl={gymSettings.logoUrl} sizeClass="h-8 w-8" />
+            <span>Nitrix</span>
           </button>
 
           {/* Zone 2: Desktop Single-line Nav Links */}
@@ -262,7 +281,7 @@ export default function App() {
                   : 'border-transparent text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              Tótem Acceso
+              Control de Acceso
             </button>
             <button
               type="button"
@@ -312,24 +331,34 @@ export default function App() {
 
       {/* Main Content */}
       <main className="mx-auto w-full max-w-7xl px-4 py-6 pb-24 sm:px-6 md:pb-10">
-        {/* Contextual Workspace Header + PWA Install Prompt */}
+        {/* Contextual Workspace Header + Settings + PWA Install */}
         <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h1 className="font-display text-3xl font-bold tracking-tight text-white">
               {activeTab === 'recepcion'
                 ? 'Recepción y Socios'
                 : activeTab === 'totem'
-                ? 'Tótem de Acceso'
-                : 'Campañas y Métricas'}
+                ? 'Control de Acceso'
+                : 'Campañas de Reactivación'}
             </h1>
             <p className="mt-0.5 text-xs text-zinc-400">
               {session.mode === 'demo'
-                ? `${session.email} · Modo Demo en memoria`
+                ? `${session.email} · Modo Local en memoria`
                 : session.email}
             </p>
           </div>
 
-          <PWAInstallButton />
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowSettingsModal(true)}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3.5 text-xs font-semibold text-zinc-200 transition-colors hover:border-zinc-600 hover:text-white whitespace-nowrap shrink-0"
+            >
+              <Settings className="h-4 w-4 text-emerald-400" />
+              <span>Configuración</span>
+            </button>
+            <PWAInstallButton />
+          </div>
         </div>
 
         {usingCacheFallback && (
@@ -354,6 +383,8 @@ export default function App() {
           <ReceptionView
             socios={socios}
             pagos={pagos}
+            accesos={accesos}
+            cuotaEstandar={gymSettings.cuotaEstandar}
             loading={dataLoading}
             showNewModal={showNewModal}
             onOpenNewModal={() => setShowNewModal(true)}
@@ -369,7 +400,7 @@ export default function App() {
           <TotemView
             socios={socios}
             accesos={accesos}
-            onEvaluateScan={handleEvaluateTotemScan}
+            onEvaluateScan={handleEvaluateAccessScan}
             onCommitRescan={handleCommitRescan}
           />
         )}
@@ -404,7 +435,7 @@ export default function App() {
             }`}
           >
             <QrCode className="h-5 w-5" />
-            <span className="text-[11px] font-medium tracking-tight">Tótem</span>
+            <span className="text-[11px] font-medium tracking-tight">Control Acceso</span>
           </button>
 
           <button
@@ -419,6 +450,13 @@ export default function App() {
           </button>
         </div>
       </nav>
+
+      <GymSettingsModal
+        open={showSettingsModal}
+        settings={gymSettings}
+        onClose={() => setShowSettingsModal(false)}
+        onSave={handleSaveSettings}
+      />
 
       <OfflineIndicator />
     </div>
