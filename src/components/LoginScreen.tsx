@@ -1,0 +1,142 @@
+import React, { useState } from 'react';
+import { Dumbbell, Lock, Mail, ArrowRight, AlertCircle } from 'lucide-react';
+import { isSupabaseConfigured } from '../services/supabaseClient';
+import { signInAdmin } from '../services/gymRepository';
+import { AdminSession } from '../types/gym';
+
+interface LoginScreenProps {
+  onSuccess: (session: AdminSession) => void;
+}
+
+export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
+  const [email, setEmail] = useState(isSupabaseConfigured ? '' : 'recepcion@forzagym.com');
+  const [password, setPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    if (isSupabaseConfigured && (!email.trim() || !password)) {
+      setError('Ingresá tu email y contraseña de administrador.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const { session, error: authError } = await signInAdmin(email, password);
+      if (authError || !session) {
+        setError(authError || 'No se pudo iniciar sesión.');
+        return;
+      }
+      onSuccess(session);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Error de autenticación.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDemoEnter = async () => {
+    setError(null);
+    setLoading(true);
+    try {
+      const { session } = await signInAdmin('recepcion@forzagym.local', '');
+      if (session) onSuccess(session);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <main className="flex min-h-screen flex-col items-center justify-center bg-zinc-950 px-4 py-10">
+      <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 sm:p-8">
+        <div className="flex items-center gap-3">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
+            <Dumbbell className="h-6 w-6" />
+          </div>
+          <div>
+            <h1 className="font-display text-2xl font-bold tracking-tight text-zinc-100">
+              Forza Gym
+            </h1>
+            <p className="text-xs text-zinc-400">Acceso Administración</p>
+          </div>
+        </div>
+
+        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+          <div>
+            <label htmlFor="admin-email" className="block text-xs font-medium text-zinc-300">
+              Correo electrónico
+            </label>
+            <div className="relative mt-1.5">
+              <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+              <input
+                id="admin-email"
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="admin@tugimnasio.com"
+                className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-10 pr-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="admin-password" className="block text-xs font-medium text-zinc-300">
+              Contraseña
+            </label>
+            <div className="relative mt-1.5">
+              <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+              <input
+                id="admin-password"
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-10 pr-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-3 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <span>{loading ? 'Verificando...' : 'Ingresar al Panel'}</span>
+            <ArrowRight className="h-4 w-4" />
+          </button>
+        </form>
+
+        {!isSupabaseConfigured && (
+          <div className="mt-6 border-t border-zinc-800 pt-5">
+            <p className="text-xs leading-relaxed text-zinc-400">
+              Supabase no configurado en variables de entorno. Podés probar todas las vistas con el padrón local de 480 socios.
+            </p>
+            <button
+              type="button"
+              onClick={handleDemoEnter}
+              disabled={loading}
+              className="mt-3 flex min-h-[44px] w-full items-center justify-center rounded-lg border border-zinc-700 bg-zinc-950 px-4 py-2.5 text-xs font-semibold text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white"
+            >
+              Ingresar en Modo Demo (Sin Supabase)
+            </button>
+          </div>
+        )}
+      </div>
+    </main>
+  );
+};

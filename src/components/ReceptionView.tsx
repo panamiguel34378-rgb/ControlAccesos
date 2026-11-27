@@ -1,0 +1,1242 @@
+import React, { useDeferredValue, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Banknote,
+  Camera,
+  Check,
+  CheckCircle2,
+  Copy,
+  CreditCard,
+  ExternalLink,
+  FileText,
+  Loader2,
+  MessageCircle,
+  RefreshCw,
+  Search,
+  Trash2,
+  Upload,
+  UserPlus,
+  Users,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { getFichaSignedUrl } from '../services/gymRepository';
+import { MetodoPago, Pago, Socio } from '../types/gym';
+import {
+  addDaysISO,
+  buildWhatsAppUrl,
+  diffDaysFromToday,
+  formatARS,
+  formatDateAR,
+  getSocioStatus,
+  getTodayISO,
+  isSameLocalDay,
+  normalizeSearchText,
+  sanitizePhone,
+} from '../utils/dates';
+import { CompressedImageResult, compressFichaImage } from '../utils/imageCompression';
+
+type StatusFilter = 'todos' | 'activos' | 'por_vencer' | 'vencidos';
+
+const MONTO_PRESETS = [31000, 25000, 18000] as const;
+
+interface ReceptionViewProps {
+  socios: Socio[];
+  pagos: Pago[];
+  loading: boolean;
+  showNewModal: boolean;
+  onOpenNewModal: () => void;
+  onCloseNewModal: () => void;
+  onCreateSocio: (input: {
+    nombre: string;
+    telefono: string;
+    monto: number;
+    metodo: MetodoPago;
+    fichaBlob?: Blob | null;
+    fichaDataUrl?: string | null;
+  }) => Promise<void>;
+  onRenewSocio: (input: {
+    socio: Socio;
+    monto: number;
+    metodo: MetodoPago;
+  }) => Promise<void>;
+  onUploadFicha: (input: {
+    socio: Socio;
+    fichaBlob: Blob;
+    fichaDataUrl?: string;
+  }) => Promise<Socio>;
+}
+
+const PAGE_SIZE = 40;
+
+export const ReceptionView: React.FC<ReceptionViewProps> = ({
+  socios,
+  pagos,
+  loading,
+  showNewModal,
+  onOpenNewModal,
+  onCloseNewModal,
+  onCreateSocio,
+  onRenewSocio,
+  onUploadFicha,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const deferredQuery = useDeferredValue(searchQuery);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('todos');
+  const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+
+  // New Member Form State
+  const [newNombre, setNewNombre] = useState('');
+  const [newTelefono, setNewTelefono] = useState('54911');
+  const [newMonto, setNewMonto] = useState('31000');
+  const [newMetodo, setNewMetodo] = useState<MetodoPago>('Efectivo');
+  const [newFicha, setNewFicha] = useState<CompressedImageResult | null>(null);
+  const [newFichaCompressing, setNewFichaCompressing] = useState(false);
+  const [newSubmitting, setNewSubmitting] = useState(false);
+  const [newError, setNewError] = useState<string | null>(null);
+
+  // Renew Modal State
+  const [renewTarget, setRenewTarget] = useState<Socio | null>(null);
+  const [renewMonto, setRenewMonto] = useState('31000');
+  const [renewMetodo, setRenewMetodo] = useState<MetodoPago>('Transferencia');
+  const [renewSubmitting, setRenewSubmitting] = useState(false);
+  const [renewError, setRenewError] = useState<string | null>(null);
+
+  // Ficha Upload / Viewer State
+  const rowFichaInputRef = useRef<HTMLInputElement | null>(null);
+  const [rowFichaTarget, setRowFichaTarget] = useState<Socio | null>(null);
+  const [uploadingFichaId, setUploadingFichaId] = useState<string | null>(null);
+  const [fichaViewer, setFichaViewer] = useState<{
+    socio: Socio;
+    url: string | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const [actionToast, setActionToast] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const today = getTodayISO();
+
+  const summary = useMemo(() => {
+    let activos = 0;
+    let porVencer = 0;
+    let vencidos = 0;
+
+    for (const s of socios) {
+      const dias = diffDaysFromToday(s.fecha_vencimiento);
+      if (dias >= 0) activos++;
+      if (dias >= 1 && dias <= 3) porVencer++;
+      if (dias < 0) vencidos++;
+    }
+
+    let efectivoHoy = 0;
+    let transferenciaHoy = 0;
+    let pagosHoyCount = 0;
+
+    for (const p of pagos) {
+      if (isSameLocalDay(p.fecha_pago, today)) {
+        pagosHoyCount++;
+        if (p.metodo === 'Efectivo') {
+          efectivoHoy += Number(p.monto);
+        } else {
+          transferenciaHoy += Number(p.monto);
+        }
+      }
+    }
+
+    return {
+      activos,
+      porVencer,
+      vencidos,
+      totalCajaHoy: efectivoHoy + transferenciaHoy,
+      efectivoHoy,
+      transferenciaHoy,
+      pagosHoyCount,
+    };
+  }, [socios, pagos, today]);
+
+  const filteredSocios = useMemo(() => {
+    const q = normalizeSearchText(deferredQuery);
+    const digitsQuery = sanitizePhone(deferredQuery);
+
+    return socios.filter((s) => {
+      if (statusFilter !== 'todos') {
+        const dias = diffDaysFromToday(s.fecha_vencimiento);
+        if (statusFilter === 'activos' && dias < 0) return false;
+        if (statusFilter === 'por_vencer' && (dias < 0 || dias > 3)) return false;
+        if (statusFilter === 'vencidos' && dias >= 0) return false;
+      }
+
+      if (!q && !digitsQuery) return true;
+      const nameMatch = q ? normalizeSearchText(s.nombre).includes(q) : false;
+      const phoneMatch = digitsQuery ? sanitizePhone(s.telefono).includes(digitsQuery) : false;
+      return nameMatch || phoneMatch;
+    });
+  }, [socios, deferredQuery, statusFilter]);
+
+  const visibleSocios = useMemo(
+    () => filteredSocios.slice(0, visibleLimit),
+    [filteredSocios, visibleLimit]
+  );
+
+  const showToastMessage = (msg: string) => {
+    setActionToast(msg);
+    window.setTimeout(() => {
+      setActionToast((prev) => (prev === msg ? null : prev));
+    }, 3000);
+  };
+
+  const handleFilterChange = (next: StatusFilter) => {
+    setStatusFilter(next);
+    setVisibleLimit(PAGE_SIZE);
+  };
+
+  const handleSearchChange = (value: string) => {
+    setSearchQuery(value);
+    setVisibleLimit(PAGE_SIZE);
+  };
+
+  const handleNewFichaChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setNewError(null);
+    setNewFichaCompressing(true);
+    try {
+      const compressed = await compressFichaImage(file);
+      setNewFicha(compressed);
+    } catch (err) {
+      setNewError(err instanceof Error ? err.message : 'No se pudo procesar la foto.');
+    } finally {
+      setNewFichaCompressing(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleCloseNew = () => {
+    setNewFicha(null);
+    setNewError(null);
+    onCloseNewModal();
+  };
+
+  const handleCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNewError(null);
+    const cleanPhone = sanitizePhone(newTelefono);
+    const montoNum = Number(newMonto);
+
+    if (newNombre.trim().length < 2) {
+      setNewError('Ingresá el nombre completo del socio.');
+      return;
+    }
+    if (cleanPhone.length < 10) {
+      setNewError('Ingresá un teléfono válido con código de país (ej. 5491155443322).');
+      return;
+    }
+    if (!Number.isFinite(montoNum) || montoNum < 0) {
+      setNewError('Ingresá un monto válido mayor o igual a 0.');
+      return;
+    }
+
+    setNewSubmitting(true);
+    try {
+      await onCreateSocio({
+        nombre: newNombre.trim(),
+        telefono: cleanPhone,
+        monto: montoNum,
+        metodo: newMetodo,
+        fichaBlob: newFicha?.blob || null,
+        fichaDataUrl: newFicha?.dataUrl || null,
+      });
+      setNewNombre('');
+      setNewTelefono('54911');
+      setNewMonto('31000');
+      setNewMetodo('Efectivo');
+      setNewFicha(null);
+      onCloseNewModal();
+    } catch (err) {
+      setNewError(err instanceof Error ? err.message : 'No se pudo registrar el socio.');
+    } finally {
+      setNewSubmitting(false);
+    }
+  };
+
+  const openRenewModal = (socio: Socio) => {
+    setRenewTarget(socio);
+    setRenewMonto('31000');
+    setRenewMetodo('Transferencia');
+    setRenewError(null);
+  };
+
+  const handleRenewSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renewTarget) return;
+    setRenewError(null);
+
+    const montoNum = Number(renewMonto);
+    if (!Number.isFinite(montoNum) || montoNum < 0) {
+      setRenewError('Ingresá un monto válido mayor o igual a 0.');
+      return;
+    }
+
+    setRenewSubmitting(true);
+    try {
+      await onRenewSocio({
+        socio: renewTarget,
+        monto: montoNum,
+        metodo: renewMetodo,
+      });
+      setRenewTarget(null);
+    } catch (err) {
+      setRenewError(err instanceof Error ? err.message : 'Error al renovar cuota.');
+    } finally {
+      setRenewSubmitting(false);
+    }
+  };
+
+  const getCarnetUrl = (socio: Socio) =>
+    `${window.location.origin}/carnet/${socio.qr_token}`;
+
+  const getWhatsAppQrLink = (socio: Socio) => {
+    const carnetUrl = getCarnetUrl(socio);
+    const msg = `¡Hola ${socio.nombre}! Bienvenido/a a Forza Gym. Acá tenés el enlace directo a tu Carnet Digital con tu QR de acceso (vencimiento ${formatDateAR(
+      socio.fecha_vencimiento
+    )}): ${carnetUrl}`;
+    return buildWhatsAppUrl(socio.telefono, msg);
+  };
+
+  const handleCopyCarnet = async (socio: Socio) => {
+    const url = getCarnetUrl(socio);
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedId(socio.id);
+      showToastMessage(`URL del carnet de ${socio.nombre} copiada al portapapeles`);
+      window.setTimeout(() => {
+        setCopiedId((prev) => (prev === socio.id ? null : prev));
+      }, 2000);
+    } catch {
+      showToastMessage(`Enlace: ${url}`);
+    }
+  };
+
+  const triggerFichaUploadFor = (socio: Socio) => {
+    setRowFichaTarget(socio);
+    rowFichaInputRef.current?.click();
+  };
+
+  const handleRowFichaFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const target = rowFichaTarget;
+    e.target.value = '';
+    if (!file || !target) return;
+
+    setUploadingFichaId(target.id);
+    try {
+      const compressed = await compressFichaImage(file);
+      const updated = await onUploadFicha({
+        socio: target,
+        fichaBlob: compressed.blob,
+        fichaDataUrl: compressed.dataUrl,
+      });
+      showToastMessage(`Ficha guardada (${compressed.sizeKB} KB) para ${updated.nombre}`);
+
+      if (fichaViewer && fichaViewer.socio.id === updated.id) {
+        const signed = await getFichaSignedUrl(updated.ficha_url || `${updated.id}.jpg`);
+        setFichaViewer({
+          socio: updated,
+          url: signed,
+          loading: false,
+          error: null,
+        });
+      }
+    } catch (err) {
+      showToastMessage(err instanceof Error ? err.message : 'Error al subir la ficha.');
+    } finally {
+      setUploadingFichaId(null);
+      setRowFichaTarget(null);
+    }
+  };
+
+  const handleViewFicha = async (socio: Socio) => {
+    if (!socio.ficha_url) return;
+    setFichaViewer({
+      socio,
+      url: null,
+      loading: true,
+      error: null,
+    });
+    try {
+      const url = await getFichaSignedUrl(socio.ficha_url);
+      setFichaViewer({
+        socio,
+        url,
+        loading: false,
+        error: null,
+      });
+    } catch (err) {
+      setFichaViewer({
+        socio,
+        url: null,
+        loading: false,
+        error: err instanceof Error ? err.message : 'No se pudo cargar la ficha médica.',
+      });
+    }
+  };
+
+  const renewPreviewDate = renewTarget
+    ? addDaysISO(
+        renewTarget.fecha_vencimiento >= today ? renewTarget.fecha_vencimiento : today,
+        30
+      )
+    : '';
+
+  return (
+    <div className="space-y-6">
+      {/* Shared hidden file input for uploading/replacing member medical waiver photos */}
+      <input
+        ref={rowFichaInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={handleRowFichaFileChange}
+        className="hidden"
+        aria-hidden="true"
+      />
+
+      {actionToast && (
+        <div
+          role="status"
+          className="fixed bottom-20 right-4 z-50 rounded-lg border border-emerald-500/40 bg-zinc-900 px-4 py-2.5 text-xs font-medium text-emerald-300 shadow-lg md:bottom-6"
+        >
+          {actionToast}
+        </div>
+      )}
+
+      {/* Top KPI Summary Cards */}
+      <section aria-label="Resumen de recepción" className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-400">Socios Activos</span>
+            <Users className="h-4 w-4 text-emerald-400" />
+          </div>
+          <div className="mt-2 flex items-baseline gap-2.5">
+            <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
+              {loading ? '—' : summary.activos}
+            </span>
+            <span className="text-xs text-zinc-400 tabular-nums">
+              de {socios.length} totales
+            </span>
+          </div>
+          <p className="mt-2 text-xs text-zinc-500">Vencimiento igual o posterior a hoy</p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => handleFilterChange(statusFilter === 'por_vencer' ? 'todos' : 'por_vencer')}
+          className="rounded-xl border border-zinc-800 bg-zinc-900 p-5 text-left transition-colors hover:border-amber-500/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-400">Por Vencer (1 a 3 días)</span>
+            <AlertTriangle className="h-4 w-4 text-amber-400" />
+          </div>
+          <div className="mt-2 flex items-baseline gap-2.5">
+            <span className="font-mono text-3xl font-bold text-amber-400 tabular-nums">
+              {loading ? '—' : summary.porVencer}
+            </span>
+            <span className="text-xs text-zinc-400">socios</span>
+          </div>
+          <p className="mt-2 text-xs text-zinc-500">
+            {statusFilter === 'por_vencer' ? 'Filtro activo · Tocá para ver todos' : 'Tocá para filtrar por vencer'}
+          </p>
+        </button>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-400">Caja de Hoy</span>
+            <Banknote className="h-4 w-4 text-emerald-400" />
+          </div>
+          <div className="mt-2 flex items-baseline justify-between gap-2">
+            <span className="font-mono text-3xl font-bold text-emerald-400 tabular-nums">
+              {loading ? '—' : formatARS(summary.totalCajaHoy)}
+            </span>
+            <span className="text-xs text-zinc-400 tabular-nums">
+              {summary.pagosHoyCount} {summary.pagosHoyCount === 1 ? 'cobro' : 'cobros'}
+            </span>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-300 tabular-nums">
+            <span>Efectivo: <strong className="font-mono text-zinc-100">{formatARS(summary.efectivoHoy)}</strong></span>
+            <span aria-hidden="true" className="text-zinc-600">·</span>
+            <span>Transferencia: <strong className="font-mono text-zinc-100">{formatARS(summary.transferenciaHoy)}</strong></span>
+          </div>
+        </div>
+      </section>
+
+      {/* Search + Segmented Filters + Mobile CTA */}
+      <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => handleSearchChange(e.target.value)}
+              placeholder="Buscar socio por nombre o teléfono (54911...)"
+              aria-label="Buscar socio por nombre o teléfono"
+              className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-10 pr-4 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="tablist"
+              aria-label="Filtrar por estado"
+              className="flex flex-1 items-center gap-1 overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 p-1 sm:flex-initial"
+            >
+              {(
+                [
+                  { id: 'todos', label: `Todos (${socios.length})` },
+                  { id: 'activos', label: `Activos (${summary.activos})` },
+                  { id: 'por_vencer', label: `Por vencer (${summary.porVencer})` },
+                  { id: 'vencidos', label: `Vencidos (${summary.vencidos})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  role="tab"
+                  type="button"
+                  aria-selected={statusFilter === tab.id}
+                  onClick={() => handleFilterChange(tab.id)}
+                  className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                    statusFilter === tab.id
+                      ? 'bg-zinc-800 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={onOpenNewModal}
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 whitespace-nowrap shrink-0 md:hidden"
+            >
+              <UserPlus className="h-4 w-4" />
+              <span>Nuevo Socio</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Results Count */}
+        <div className="mt-4 flex items-center justify-between border-b border-zinc-800 pb-3 text-xs text-zinc-400">
+          <span className="tabular-nums">
+            Mostrando {visibleSocios.length} de {filteredSocios.length} socios
+          </span>
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => handleSearchChange('')}
+              className="text-emerald-400 hover:underline"
+            >
+              Limpiar búsqueda
+            </button>
+          )}
+        </div>
+
+        {/* Empty / Loading States */}
+        {loading ? (
+          <div className="divide-y divide-zinc-800/80">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className="flex items-center justify-between py-4">
+                <div className="space-y-2">
+                  <div className="h-4 w-44 animate-pulse rounded bg-zinc-800" />
+                  <div className="h-3 w-28 animate-pulse rounded bg-zinc-800" />
+                </div>
+                <div className="h-9 w-36 animate-pulse rounded-lg bg-zinc-800" />
+              </div>
+            ))}
+          </div>
+        ) : visibleSocios.length === 0 ? (
+          <div className="py-12 text-center">
+            <p className="text-sm font-medium text-zinc-300">
+              No se encontraron socios con ese criterio.
+            </p>
+            <p className="mt-1 text-xs text-zinc-500">
+              Probá otro nombre, teléfono o cambiá el filtro de estado.
+            </p>
+          </div>
+        ) : (
+          <>
+            {/* Desktop Table */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr className="border-b border-zinc-800 text-xs font-medium text-zinc-400">
+                    <th className="py-3 pr-4">Socio</th>
+                    <th className="px-3 py-3">Teléfono</th>
+                    <th className="px-3 py-3">Estado</th>
+                    <th className="px-3 py-3">Vencimiento</th>
+                    <th className="py-3 pl-3 text-right">Acciones</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800/70 text-sm">
+                  {visibleSocios.map((socio) => {
+                    const status = getSocioStatus(socio.fecha_vencimiento);
+                    const isUploadingFicha = uploadingFichaId === socio.id;
+                    const isCopied = copiedId === socio.id;
+
+                    return (
+                      <tr
+                        key={socio.id}
+                        className="transition-colors hover:bg-zinc-950/60"
+                      >
+                        <td className="py-3 pr-4 font-semibold text-zinc-100">
+                          {socio.nombre}
+                        </td>
+                        <td className="px-3 py-3 font-mono text-xs text-zinc-300 tabular-nums">
+                          {socio.telefono}
+                        </td>
+                        <td className="px-3 py-3">
+                          <span
+                            className={`inline-flex items-center gap-1.5 text-xs font-semibold tabular-nums ${
+                              status.kind === 'active'
+                                ? 'text-emerald-400'
+                                : status.kind === 'expiring'
+                                ? 'text-amber-400'
+                                : 'text-red-400'
+                            }`}
+                          >
+                            {status.kind === 'active' ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            ) : status.kind === 'expiring' ? (
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            ) : (
+                              <XCircle className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                            <span>{status.label}</span>
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 font-mono text-xs text-zinc-400 tabular-nums">
+                          {formatDateAR(socio.fecha_vencimiento)}
+                        </td>
+                        <td className="py-3 pl-3">
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openRenewModal(socio)}
+                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-zinc-800 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 transition-colors hover:bg-emerald-500 hover:text-zinc-950 whitespace-nowrap shrink-0"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              <span>Renovar (+30d)</span>
+                            </button>
+
+                            <a
+                              href={getWhatsAppQrLink(socio)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-emerald-400 transition-colors hover:border-emerald-500/60 hover:bg-emerald-500/10 whitespace-nowrap shrink-0"
+                            >
+                              <MessageCircle className="h-3.5 w-3.5" />
+                              <span>Enviar QR</span>
+                            </a>
+
+                            {/* Abrir / Copiar Carnet */}
+                            <div className="inline-flex items-center rounded-lg border border-zinc-700 bg-zinc-950 shrink-0">
+                              <a
+                                href={`/carnet/${socio.qr_token}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="Abrir Carnet en nueva pestaña"
+                                className="inline-flex min-h-[34px] items-center gap-1.5 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:text-white whitespace-nowrap"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+                                <span>Abrir Carnet</span>
+                              </a>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyCarnet(socio)}
+                                title="Copiar URL del Carnet"
+                                aria-label={`Copiar URL del carnet de ${socio.nombre}`}
+                                className="inline-flex min-h-[34px] items-center gap-1 border-l border-zinc-800 px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:text-emerald-400 whitespace-nowrap"
+                              >
+                                {isCopied ? (
+                                  <>
+                                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                    <span className="text-emerald-400">Copiado</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3.5 w-3.5" />
+                                    <span>Copiar</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+
+                            {/* Ver Ficha / Subir Ficha */}
+                            {socio.ficha_url ? (
+                              <button
+                                type="button"
+                                onClick={() => handleViewFicha(socio)}
+                                title="Ver Ficha Médica / Deslinde"
+                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/50 hover:text-emerald-300 whitespace-nowrap shrink-0"
+                              >
+                                <FileText className="h-3.5 w-3.5 text-emerald-400" />
+                                <span>Ver Ficha</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isUploadingFicha}
+                                onClick={() => triggerFichaUploadFor(socio)}
+                                title="Subir foto de Ficha Médica / Deslinde"
+                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-zinc-500 hover:text-zinc-200 whitespace-nowrap shrink-0 disabled:opacity-60"
+                              >
+                                {isUploadingFicha ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Upload className="h-3.5 w-3.5" />
+                                )}
+                                <span>{isUploadingFicha ? 'Subiendo...' : 'Subir Ficha'}</span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Card List */}
+            <div className="divide-y divide-zinc-800/80 md:hidden">
+              {visibleSocios.map((socio) => {
+                const status = getSocioStatus(socio.fecha_vencimiento);
+                const isUploadingFicha = uploadingFichaId === socio.id;
+                const isCopied = copiedId === socio.id;
+
+                return (
+                  <div key={socio.id} className="py-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <h3 className="truncate text-base font-semibold text-zinc-100">
+                          {socio.nombre}
+                        </h3>
+                        <p className="mt-0.5 font-mono text-xs text-zinc-400 tabular-nums">
+                          {socio.telefono} · Vence {formatDateAR(socio.fecha_vencimiento)}
+                        </p>
+                      </div>
+                      {socio.ficha_url ? (
+                        <button
+                          type="button"
+                          onClick={() => handleViewFicha(socio)}
+                          className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-xs font-medium text-emerald-300"
+                        >
+                          <FileText className="h-4 w-4" />
+                          <span>Ver Ficha</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isUploadingFicha}
+                          onClick={() => triggerFichaUploadFor(socio)}
+                          className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-3 text-xs font-medium text-zinc-400"
+                        >
+                          {isUploadingFicha ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Camera className="h-4 w-4" />
+                          )}
+                          <span>{isUploadingFicha ? 'Subiendo...' : 'Ficha'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="mt-2">
+                      <span
+                        className={`inline-flex items-center gap-1.5 text-xs font-semibold tabular-nums ${
+                          status.kind === 'active'
+                            ? 'text-emerald-400'
+                            : status.kind === 'expiring'
+                            ? 'text-amber-400'
+                            : 'text-red-400'
+                        }`}
+                      >
+                        {status.kind === 'active' ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        ) : status.kind === 'expiring' ? (
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <XCircle className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span>{status.label}</span>
+                      </span>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openRenewModal(socio)}
+                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs font-semibold text-zinc-100 active:bg-emerald-500 active:text-zinc-950"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>Renovar (+30d)</span>
+                      </button>
+                      <a
+                        href={getWhatsAppQrLink(socio)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-xs font-semibold text-emerald-400"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        <span>Enviar QR</span>
+                      </a>
+                    </div>
+
+                    <div className="mt-2 grid grid-cols-2 gap-2">
+                      <a
+                        href={`/carnet/${socio.qr_token}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+                        <span>Abrir Carnet</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyCarnet(socio)}
+                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200"
+                      >
+                        {isCopied ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                            <span className="text-emerald-400">URL Copiada</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5 text-zinc-400" />
+                            <span>Copiar Carnet</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {visibleSocios.length < filteredSocios.length && (
+              <div className="mt-4 flex justify-center border-t border-zinc-800 pt-4">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
+                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-950 px-5 py-2 text-xs font-semibold text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white"
+                >
+                  Mostrar más ({filteredSocios.length - visibleSocios.length} restantes)
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </section>
+
+      {/* Modal: + Nuevo Socio */}
+      {showNewModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-member-title"
+        >
+          <div className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-zinc-800 bg-zinc-900 p-6 sm:rounded-2xl">
+            <div className="flex items-center justify-between">
+              <h2 id="new-member-title" className="font-display text-2xl font-bold text-zinc-100">
+                Nuevo Socio
+              </h2>
+              <button
+                type="button"
+                onClick={handleCloseNew}
+                aria-label="Cerrar modal"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateSubmit} className="mt-5 space-y-4">
+              <div>
+                <label htmlFor="new-nombre" className="block text-xs font-medium text-zinc-300">
+                  Nombre completo
+                </label>
+                <input
+                  id="new-nombre"
+                  type="text"
+                  required
+                  autoFocus
+                  value={newNombre}
+                  onChange={(e) => setNewNombre(e.target.value)}
+                  placeholder="Ej. Julián Álvarez"
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="new-telefono" className="block text-xs font-medium text-zinc-300">
+                  Teléfono WhatsApp (formato 54911...)
+                </label>
+                <input
+                  id="new-telefono"
+                  type="tel"
+                  required
+                  value={newTelefono}
+                  onChange={(e) => setNewTelefono(e.target.value)}
+                  placeholder="5491155443322"
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="new-monto" className="block text-xs font-medium text-zinc-300">
+                  Monto ($)
+                </label>
+                <input
+                  id="new-monto"
+                  type="number"
+                  min="0"
+                  step="500"
+                  required
+                  value={newMonto}
+                  onChange={(e) => setNewMonto(e.target.value)}
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
+                />
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  {MONTO_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setNewMonto(String(preset))}
+                      className={`min-h-[38px] rounded-lg border font-mono text-xs font-semibold transition-colors tabular-nums ${
+                        Number(newMonto) === preset
+                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                          : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-600'
+                      }`}
+                    >
+                      {formatARS(preset)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <span className="block text-xs font-medium text-zinc-300">Método de pago</span>
+                <div className="mt-1.5 grid grid-cols-2 gap-2">
+                  {(['Efectivo', 'Transferencia'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setNewMetodo(m)}
+                      className={`flex min-h-[44px] items-center justify-center gap-2 rounded-lg border text-xs font-semibold transition-colors ${
+                        newMetodo === m
+                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                          : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {m === 'Efectivo' ? (
+                        <Banknote className="h-4 w-4" />
+                      ) : (
+                        <CreditCard className="h-4 w-4" />
+                      )}
+                      <span>{m}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Optional Medical Waiver Photo */}
+              <div>
+                <label htmlFor="new-ficha" className="block text-xs font-medium text-zinc-300">
+                  Foto de Ficha / Deslinde firmado (opcional)
+                </label>
+
+                {newFicha ? (
+                  <div className="mt-1.5 flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <img
+                        src={newFicha.dataUrl}
+                        alt="Vista previa de ficha médica"
+                        className="h-12 w-12 shrink-0 rounded object-cover border border-zinc-700"
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-emerald-400">
+                          Imagen lista ({newFicha.sizeKB} KB)
+                        </p>
+                        <p className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                          {newFicha.width}×{newFicha.height}px · JPEG
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setNewFicha(null)}
+                      aria-label="Quitar foto"
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ) : (
+                  <label
+                    htmlFor="new-ficha"
+                    className="mt-1.5 flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-3 py-2.5 text-xs font-medium text-zinc-300 transition-colors hover:border-emerald-500/60 hover:text-emerald-300"
+                  >
+                    {newFichaCompressing ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                        <span>Comprimiendo imagen...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Camera className="h-4 w-4 text-zinc-400" />
+                        <span>Sacar foto o elegir archivo</span>
+                      </>
+                    )}
+                    <input
+                      id="new-ficha"
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handleNewFichaChange}
+                      className="sr-only"
+                    />
+                  </label>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-xs text-zinc-400">
+                Vencimiento asignado:{' '}
+                <strong className="font-mono text-emerald-400 tabular-nums">
+                  {formatDateAR(addDaysISO(today, 30))}
+                </strong>{' '}
+                (+30 días)
+              </div>
+
+              {newError && (
+                <p role="alert" className="text-xs text-red-400">
+                  {newError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={handleCloseNew}
+                  className="min-h-[44px] rounded-lg border border-zinc-700 px-4 text-sm font-medium text-zinc-300 hover:bg-zinc-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={newSubmitting || newFichaCompressing}
+                  className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  {newSubmitting ? 'Guardando...' : 'Crear y Cobrar'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Renovar (+30d) */}
+      {renewTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="renew-member-title"
+        >
+          <div className="w-full max-w-md rounded-t-2xl border border-zinc-800 bg-zinc-900 p-6 sm:rounded-2xl">
+            <div className="flex items-center justify-between">
+              <h2 id="renew-member-title" className="font-display text-2xl font-bold text-zinc-100">
+                Renovar Cuota (+30 días)
+              </h2>
+              <button
+                type="button"
+                onClick={() => setRenewTarget(null)}
+                aria-label="Cerrar modal"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 rounded-lg border border-zinc-800 bg-zinc-950 p-3.5">
+              <p className="text-sm font-semibold text-zinc-100">{renewTarget.nombre}</p>
+              <p className="mt-1 font-mono text-xs text-zinc-400 tabular-nums">
+                Vencimiento actual: {formatDateAR(renewTarget.fecha_vencimiento)} → Nuevo:{' '}
+                <strong className="text-emerald-400">{formatDateAR(renewPreviewDate)}</strong>
+              </p>
+            </div>
+
+            <form onSubmit={handleRenewSubmit} className="mt-4 space-y-4">
+              <div>
+                <label htmlFor="renew-monto" className="block text-xs font-medium text-zinc-300">
+                  Monto de renovación ($)
+                </label>
+                <input
+                  id="renew-monto"
+                  type="number"
+                  min="0"
+                  step="500"
+                  required
+                  value={renewMonto}
+                  onChange={(e) => setRenewMonto(e.target.value)}
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
+                />
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  {MONTO_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setRenewMonto(String(preset))}
+                      className={`min-h-[38px] rounded-lg border font-mono text-xs font-semibold transition-colors tabular-nums ${
+                        Number(renewMonto) === preset
+                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                          : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-600'
+                      }`}
+                    >
+                      {formatARS(preset)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <span className="block text-xs font-medium text-zinc-300">Método de pago</span>
+                <div className="mt-1.5 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRenewMetodo('Efectivo')}
+                    className={`flex min-h-[44px] items-center justify-center gap-2 rounded-lg border text-xs font-semibold transition-colors ${
+                      renewMetodo === 'Efectivo'
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                        : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <Banknote className="h-4 w-4" />
+                    <span>Efectivo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRenewMetodo('Transferencia')}
+                    className={`flex min-h-[44px] items-center justify-center gap-2 rounded-lg border text-xs font-semibold transition-colors ${
+                      renewMetodo === 'Transferencia'
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                        : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <CreditCard className="h-4 w-4" />
+                    <span>Transferencia</span>
+                  </button>
+                </div>
+              </div>
+
+              {renewError && (
+                <p role="alert" className="text-xs text-red-400">
+                  {renewError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setRenewTarget(null)}
+                  className="min-h-[44px] rounded-lg border border-zinc-700 px-4 text-sm font-medium text-zinc-300 hover:bg-zinc-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={renewSubmitting}
+                  className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  {renewSubmitting ? 'Renovando...' : 'Confirmar Pago'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Fullscreen Medical Waiver / Ficha Viewer Modal */}
+      {fichaViewer && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-zinc-950/95 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="ficha-viewer-title"
+        >
+          <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3 sm:px-6">
+            <div className="min-w-0">
+              <h2 id="ficha-viewer-title" className="truncate font-display text-xl font-bold text-zinc-100">
+                Ficha Médica · {fichaViewer.socio.nombre}
+              </h2>
+              <p className="font-mono text-xs text-zinc-400">
+                {fichaViewer.socio.ficha_url}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={uploadingFichaId === fichaViewer.socio.id}
+                onClick={() => triggerFichaUploadFor(fichaViewer.socio)}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs font-semibold text-zinc-200 hover:border-emerald-500/60 hover:text-white disabled:opacity-60"
+              >
+                <Camera className="h-4 w-4 text-emerald-400" />
+                <span>Reemplazar foto</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFichaViewer(null)}
+                aria-label="Cerrar visor"
+                className="flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-1 items-center justify-center overflow-auto p-4 sm:p-6">
+            {fichaViewer.loading ? (
+              <div className="flex flex-col items-center gap-3 text-zinc-400">
+                <Loader2 className="h-8 w-8 animate-spin text-emerald-400" />
+                <span className="text-sm">Generando acceso seguro a la ficha...</span>
+              </div>
+            ) : fichaViewer.error ? (
+              <div className="max-w-md rounded-xl border border-red-500/40 bg-red-500/10 p-5 text-center">
+                <p className="text-sm font-medium text-red-300">{fichaViewer.error}</p>
+                <button
+                  type="button"
+                  onClick={() => triggerFichaUploadFor(fichaViewer.socio)}
+                  className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-zinc-950"
+                >
+                  <Upload className="h-4 w-4" />
+                  <span>Subir nueva foto</span>
+                </button>
+              </div>
+            ) : fichaViewer.url ? (
+              <img
+                src={fichaViewer.url}
+                alt={`Ficha médica de ${fichaViewer.socio.nombre}`}
+                className="max-h-full max-w-full rounded-xl border border-zinc-800 object-contain shadow-2xl"
+              />
+            ) : null}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,6 @@
+{
+  "name": "Forza Gym",
+  "description": "PWA de gestión integral para gimnasio: control de accesos híbrido QR, caja diaria y campañas de WhatsApp.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
