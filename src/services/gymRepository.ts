@@ -10,10 +10,12 @@ import {
 import {
   addDaysISO,
   diffDaysFromToday,
+  formatDateAR,
   getTodayISO,
   isSameLocalDay,
   isValidISODate,
   normalizeSearchText,
+  parseISODateLocal,
   sanitizeNombre,
   sanitizePhone,
   sanitizeQrToken,
@@ -26,6 +28,9 @@ import {
   loadCachedSocioPhoto,
   loadCachedSocios,
   loadGymSettings,
+  removeCachedFicha,
+  removeCachedSocio,
+  removeCachedSocioPhoto,
   saveCachedAccesos,
   saveCachedFicha,
   saveCachedPagos,
@@ -43,10 +48,18 @@ const FOTOS_BUCKET = 'fotos-socios';
 const SIGNED_URL_TTL_SECONDS = 60;
 const NETWORK_TIMEOUT_MS = 10_000;
 const DOOR_FAST_TIMEOUT_MS = 3_500;
+export const HISTORICO_OVERDUE_DAYS = 60;
 
-// Synchronous in-flight locks to prevent duplicate charges/inserts from double-clicks
+// Synchronous in-flight locks to prevent duplicate charges/inserts/edits from double-clicks
 const createInFlightKeys = new Set<string>();
 const renewInFlightIds = new Set<string>();
+const updateInFlightIds = new Set<string>();
+const deleteInFlightIds = new Set<string>();
+
+function isMissingPromosColumnError(message?: string | null): boolean {
+  if (!message) return false;
+  return /acepta_promociones/i.test(message);
+}
 
 function withTimeout<T>(
   promise: PromiseLike<T>,
@@ -233,11 +246,19 @@ export async function fetchGymDashboardData(): Promise<{
       if (pagosRes.error) throw new Error(pagosRes.error.message);
       if (accesosRes.error) throw new Error(accesosRes.error.message);
 
+      const cachedPromoById = new Map(
+        loadCachedSocios().map((cs) => [cs.id, cs.acepta_promociones !== false])
+      );
+
       const socios = ((sociosRes.data || []) as Socio[]).map((s) => {
         const localFoto = loadCachedSocioPhoto(s.id, s.qr_token);
         return {
           ...s,
           foto_url: s.foto_url || (localFoto ? 'session-memory' : null),
+          acepta_promociones:
+            typeof s.acepta_promociones === 'boolean'
+              ? s.acepta_promociones
+              : cachedPromoById.get(s.id) ?? true,
         };
       });
 
@@ -330,6 +351,7 @@ export async function createSocioWithPayment(input: {
   metodo: MetodoPago;
   fechaVencimiento?: string;
   registrarPagoHoy?: boolean;
+  aceptaPromociones?: boolean;
   fichaBlob?: Blob | null;
   fichaDataUrl?: string | null;
   fotoBlob?: Blob | null;
@@ -338,6 +360,7 @@ export async function createSocioWithPayment(input: {
   const cleanNombre = sanitizeNombre(input.nombre);
   const cleanTelefono = sanitizePhone(input.telefono);
   const shouldChargeToday = input.registrarPagoHoy !== false;
+  const aceptaPromociones = input.aceptaPromociones !== false;
 
   if (cleanNombre.length < 2) {
     throw new Error('El nombre debe tener al menos 2 caracteres.');
@@ -374,7 +397,7 @@ export async function createSocioWithPayment(input: {
     const nowISO = new Date().toISOString();
 
     if (isSupabaseConfigured && supabase) {
-      const { data: socioData, error: socioError } = await withTimeout(
+      let insertRes = await withTimeout(
         supabase
           .from('socios')
           .insert({
@@ -382,17 +405,40 @@ export async function createSocioWithPayment(input: {
             telefono: cleanTelefono,
             fecha_vencimiento: fechaVencimiento,
             qr_token: qrToken,
+            acepta_promociones: aceptaPromociones,
           })
           .select()
           .single(),
         NETWORK_TIMEOUT_MS
       );
 
-      if (socioError || !socioData) {
-        throw new Error(socioError?.message || 'Error al crear socio');
+      if (insertRes.error && isMissingPromosColumnError(insertRes.error.message)) {
+        insertRes = await withTimeout(
+          supabase
+            .from('socios')
+            .insert({
+              nombre: cleanNombre,
+              telefono: cleanTelefono,
+              fecha_vencimiento: fechaVencimiento,
+              qr_token: qrToken,
+            })
+            .select()
+            .single(),
+          NETWORK_TIMEOUT_MS
+        );
       }
 
-      let createdSocio = socioData as Socio;
+      if (insertRes.error || !insertRes.data) {
+        throw new Error(insertRes.error?.message || 'Error al crear socio');
+      }
+
+      let createdSocio: Socio = {
+        ...(insertRes.data as Socio),
+        acepta_promociones:
+          typeof (insertRes.data as Socio).acepta_promociones === 'boolean'
+            ? (insertRes.data as Socio).acepta_promociones
+            : aceptaPromociones,
+      };
 
       // Upload member identity photo without blocking registration if Storage/DB column fails
       if (input.fotoDataUrl) {
@@ -536,6 +582,7 @@ export async function createSocioWithPayment(input: {
       qr_token: qrToken,
       ficha_url: fichaUrl,
       foto_url: fotoUrl,
+      acepta_promociones: aceptaPromociones,
       created_at: nowISO,
     };
 
@@ -765,6 +812,263 @@ export async function getFichaSignedUrl(fichaPath: string): Promise<string> {
   throw new Error('No se pudo obtener la imagen de la ficha médica.');
 }
 
+async function tryRemoveStorageObject(
+  ref: string | null | undefined,
+  defaultBucket: string
+): Promise<void> {
+  if (
+    !ref ||
+    ref === 'session-memory' ||
+    ref === 'local-cache' ||
+    ref.startsWith('data:') ||
+    !isSupabaseConfigured ||
+    !supabase
+  ) {
+    return;
+  }
+  try {
+    const { bucket, path } = parseStorageRef(ref, defaultBucket);
+    await withTimeout(
+      supabase.storage.from(bucket).remove([path]),
+      DOOR_FAST_TIMEOUT_MS
+    );
+  } catch {
+    // Non-blocking storage cleanup
+  }
+}
+
+export async function updateSocio(input: {
+  socio: Socio;
+  nombre: string;
+  telefono: string;
+  fechaVencimiento: string;
+  aceptaPromociones: boolean;
+  fotoBlob?: Blob | null;
+  fotoDataUrl?: string | null;
+  removeFoto?: boolean;
+  fichaBlob?: Blob | null;
+  fichaDataUrl?: string | null;
+  removeFicha?: boolean;
+}): Promise<Socio> {
+  const cleanNombre = sanitizeNombre(input.nombre);
+  const cleanTelefono = sanitizePhone(input.telefono);
+  const cleanVenc = input.fechaVencimiento.trim();
+  const aceptaPromociones = input.aceptaPromociones !== false;
+
+  if (cleanNombre.length < 2) {
+    throw new Error('El nombre debe tener al menos 2 caracteres.');
+  }
+  if (cleanTelefono.length < 10 || cleanTelefono.length > 15) {
+    throw new Error('El teléfono debe tener entre 10 y 15 dígitos.');
+  }
+  if (!isValidISODate(cleanVenc)) {
+    throw new Error('Seleccioná una fecha de vencimiento válida.');
+  }
+
+  if (updateInFlightIds.has(input.socio.id)) {
+    throw new Error('Ya se están guardando los cambios de este socio.');
+  }
+  updateInFlightIds.add(input.socio.id);
+
+  try {
+    let nextFotoUrl: string | null = input.socio.foto_url ?? null;
+    let nextFichaUrl: string | null = input.socio.ficha_url ?? null;
+
+    if (input.removeFoto) {
+      removeCachedSocioPhoto(input.socio.id, input.socio.qr_token);
+      await tryRemoveStorageObject(input.socio.foto_url, FOTOS_BUCKET);
+      nextFotoUrl = null;
+    } else if (input.fotoDataUrl) {
+      saveCachedSocioPhoto(input.socio.id, input.socio.qr_token, input.fotoDataUrl);
+      if (isSupabaseConfigured && supabase && input.fotoBlob) {
+        const storageRef = await tryUploadSocioPhotoToStorage(input.socio.id, input.fotoBlob);
+        nextFotoUrl = storageRef || 'session-memory';
+      } else {
+        nextFotoUrl = 'session-memory';
+      }
+    }
+
+    if (input.removeFicha) {
+      removeCachedFicha(input.socio.ficha_url);
+      await tryRemoveStorageObject(input.socio.ficha_url, FICHAS_BUCKET);
+      nextFichaUrl = null;
+    } else if (input.fichaBlob) {
+      const storagePath = `${input.socio.id}.jpg`;
+      if (input.fichaDataUrl) {
+        saveCachedFicha(storagePath, input.fichaDataUrl);
+      }
+      if (isSupabaseConfigured && supabase) {
+        const { error: uploadErr } = await withTimeout(
+          supabase.storage
+            .from(FICHAS_BUCKET)
+            .upload(storagePath, input.fichaBlob, {
+              contentType: 'image/jpeg',
+              upsert: true,
+            }),
+          NETWORK_TIMEOUT_MS
+        );
+        if (uploadErr) {
+          throw new Error(`Error al subir la ficha médica: ${uploadErr.message}`);
+        }
+      }
+      nextFichaUrl = storagePath;
+    }
+
+    if (isSupabaseConfigured && supabase) {
+      const patchWithPromo: Record<string, unknown> = {
+        nombre: cleanNombre,
+        telefono: cleanTelefono,
+        fecha_vencimiento: cleanVenc,
+        foto_url: nextFotoUrl,
+        ficha_url: nextFichaUrl,
+        acepta_promociones: aceptaPromociones,
+      };
+
+      let res = await withTimeout(
+        supabase
+          .from('socios')
+          .update(patchWithPromo)
+          .eq('id', input.socio.id)
+          .select()
+          .single(),
+        NETWORK_TIMEOUT_MS
+      );
+
+      if (res.error && isMissingPromosColumnError(res.error.message)) {
+        const { acepta_promociones: _ignored, ...patchWithoutPromo } = patchWithPromo;
+        res = await withTimeout(
+          supabase
+            .from('socios')
+            .update(patchWithoutPromo)
+            .eq('id', input.socio.id)
+            .select()
+            .single(),
+          NETWORK_TIMEOUT_MS
+        );
+      }
+
+      if (res.error || !res.data) {
+        throw new Error(res.error?.message || 'No se pudieron guardar los cambios del socio.');
+      }
+
+      const updated: Socio = {
+        ...(res.data as Socio),
+        foto_url: (res.data as Socio).foto_url ?? nextFotoUrl,
+        ficha_url: (res.data as Socio).ficha_url ?? nextFichaUrl,
+        acepta_promociones: aceptaPromociones,
+      };
+      upsertCachedSocio(updated);
+      return updated;
+    }
+
+    const store = getMemoryStore();
+    const updatedSocio: Socio = {
+      ...input.socio,
+      nombre: cleanNombre,
+      telefono: cleanTelefono,
+      fecha_vencimiento: cleanVenc,
+      foto_url: nextFotoUrl,
+      ficha_url: nextFichaUrl,
+      acepta_promociones: aceptaPromociones,
+    };
+    store.socios = store.socios.map((s) => (s.id === updatedSocio.id ? updatedSocio : s));
+    saveCachedSocios(store.socios);
+    return updatedSocio;
+  } finally {
+    updateInFlightIds.delete(input.socio.id);
+  }
+}
+
+export async function updateSocioPromociones(
+  socio: Socio,
+  aceptaPromociones: boolean
+): Promise<Socio> {
+  const nextVal = Boolean(aceptaPromociones);
+
+  if (isSupabaseConfigured && supabase) {
+    try {
+      const { data, error } = await withTimeout(
+        supabase
+          .from('socios')
+          .update({ acepta_promociones: nextVal })
+          .eq('id', socio.id)
+          .select()
+          .single(),
+        NETWORK_TIMEOUT_MS
+      );
+
+      if (error) {
+        if (isMissingPromosColumnError(error.message)) {
+          const fallbackUpdated: Socio = { ...socio, acepta_promociones: nextVal };
+          upsertCachedSocio(fallbackUpdated);
+          return fallbackUpdated;
+        }
+        throw new Error(error.message);
+      }
+
+      const updated: Socio = {
+        ...(data as Socio),
+        foto_url: (data as Socio).foto_url ?? socio.foto_url ?? null,
+        acepta_promociones: nextVal,
+      };
+      upsertCachedSocio(updated);
+      return updated;
+    } catch (err) {
+      if (err instanceof Error && isMissingPromosColumnError(err.message)) {
+        const fallbackUpdated: Socio = { ...socio, acepta_promociones: nextVal };
+        upsertCachedSocio(fallbackUpdated);
+        return fallbackUpdated;
+      }
+      throw err;
+    }
+  }
+
+  const store = getMemoryStore();
+  const updatedSocio: Socio = {
+    ...socio,
+    acepta_promociones: nextVal,
+  };
+  store.socios = store.socios.map((s) => (s.id === updatedSocio.id ? updatedSocio : s));
+  saveCachedSocios(store.socios);
+  return updatedSocio;
+}
+
+export async function deleteSocio(socio: Socio): Promise<void> {
+  if (deleteInFlightIds.has(socio.id)) {
+    throw new Error('Ya se está eliminando este socio.');
+  }
+  deleteInFlightIds.add(socio.id);
+
+  try {
+    if (isSupabaseConfigured && supabase) {
+      await Promise.all([
+        tryRemoveStorageObject(socio.foto_url, FOTOS_BUCKET),
+        tryRemoveStorageObject(socio.ficha_url, FICHAS_BUCKET),
+      ]);
+
+      const { error } = await withTimeout(
+        supabase.from('socios').delete().eq('id', socio.id),
+        NETWORK_TIMEOUT_MS
+      );
+
+      if (error) {
+        throw new Error(
+          `No se pudo eliminar el socio (${error.message}). Verificá los permisos RLS de eliminación.`
+        );
+      }
+
+      removeCachedSocio(socio.id, socio.qr_token, socio.ficha_url);
+      return;
+    }
+
+    const store = getMemoryStore();
+    store.socios = store.socios.filter((s) => s.id !== socio.id);
+    removeCachedSocio(socio.id, socio.qr_token, socio.ficha_url);
+  } finally {
+    deleteInFlightIds.delete(socio.id);
+  }
+}
+
 export async function renewSocioMembership(input: {
   socio: Socio;
   monto: number;
@@ -779,13 +1083,12 @@ export async function renewSocioMembership(input: {
   }
 
   const today = getTodayISO();
-  const baseDate =
-    input.socio.fecha_vencimiento >= today ? input.socio.fecha_vencimiento : today;
+  const suggested = computeSuggestedRenewalDate(input.socio.fecha_vencimiento, today);
   const requestedVenc = input.fechaVencimiento?.trim();
   if (requestedVenc && !isValidISODate(requestedVenc)) {
     throw new Error('La nueva fecha de vencimiento ingresada no es válida.');
   }
-  const newFechaVencimiento = requestedVenc || addDaysISO(baseDate, 30);
+  const newFechaVencimiento = requestedVenc || suggested.suggestedDate;
   const cleanMonto = Math.round(input.monto * 100) / 100;
 
   if (renewInFlightIds.has(input.socio.id)) {
@@ -1256,4 +1559,128 @@ export function resolveManualAccessInput(
     kind: 'no_match',
     error: 'No se encontró ningún socio coincidente. Verificá el nombre o pegá el token QR.',
   };
+}
+
+export function diffDaysRelativeTo(
+  targetISO: string,
+  referenceISO: string = getTodayISO()
+): number {
+  const target = parseISODateLocal(targetISO);
+  const ref = parseISODateLocal(referenceISO);
+  const msPerDay = 1000 * 60 * 60 * 24;
+  return Math.round((target.getTime() - ref.getTime()) / msPerDay);
+}
+
+/**
+ * Classifies a member as "Histórico" when expired for more than 60 days (> 60d overdue).
+ * Automatically returns false if they renew.
+ */
+export function isSocioHistorico(
+  socio: Pick<Socio, 'fecha_vencimiento'>,
+  hoy: string = getTodayISO()
+): boolean {
+  return diffDaysRelativeTo(socio.fecha_vencimiento, hoy) < -HISTORICO_OVERDUE_DAYS;
+}
+
+/**
+ * Computes suggested renewal expiration date:
+ * - Active or overdue < 30 days: +30 days from previous fecha_vencimiento (preserves monthly cycle)
+ * - Overdue >= 30 days: +30 days from hoy
+ */
+export function computeSuggestedRenewalDate(
+  fechaVencimientoActual: string,
+  hoy: string = getTodayISO()
+): {
+  suggestedDate: string;
+  diasRestantes: number;
+  mode: 'from_previous' | 'from_today';
+} {
+  const diasRestantes = diffDaysRelativeTo(fechaVencimientoActual, hoy);
+  if (diasRestantes > -30) {
+    return {
+      suggestedDate: addDaysISO(fechaVencimientoActual, 30),
+      diasRestantes,
+      mode: 'from_previous',
+    };
+  }
+  return {
+    suggestedDate: addDaysISO(hoy, 30),
+    diasRestantes,
+    mode: 'from_today',
+  };
+}
+
+export function getRenewalActiveDaysWarning(
+  fechaVencimientoActual: string,
+  hoy: string = getTodayISO()
+): {
+  hasActiveDays: boolean;
+  diasRestantes: number;
+  message: string | null;
+} {
+  const diasRestantes = diffDaysRelativeTo(fechaVencimientoActual, hoy);
+  if (diasRestantes > 0) {
+    return {
+      hasActiveDays: true,
+      diasRestantes,
+      message: `Atención: este socio aún tiene ${diasRestantes} ${
+        diasRestantes === 1 ? 'día vigente' : 'días vigentes'
+      } hasta el ${formatDateAR(
+        fechaVencimientoActual
+      )}. Confirmá si realmente querés cobrar y extender desde esa fecha.`,
+    };
+  }
+  return {
+    hasActiveDays: false,
+    diasRestantes,
+    message: null,
+  };
+}
+
+export function filterSociosParaCampana(
+  socios: Socio[],
+  minDaysOverdue: number,
+  searchQuery = '',
+  hoy: string = getTodayISO()
+): Array<{ socio: Socio; dias: number }> {
+  const q = normalizeSearchText(searchQuery);
+  const digits = sanitizePhone(searchQuery);
+  const items: Array<{ socio: Socio; dias: number }> = [];
+
+  for (const socio of socios) {
+    if (socio.acepta_promociones === false) continue;
+    const diff = diffDaysRelativeTo(socio.fecha_vencimiento, hoy);
+    if (diff < -minDaysOverdue) {
+      if (q || digits) {
+        const nameHit = q ? normalizeSearchText(socio.nombre).includes(q) : false;
+        const phoneHit = digits ? sanitizePhone(socio.telefono).includes(digits) : false;
+        if (!nameHit && !phoneHit) continue;
+      }
+      items.push({ socio, dias: Math.abs(diff) });
+    }
+  }
+
+  items.sort((a, b) => a.dias - b.dias);
+  return items;
+}
+
+export function countCampaignSocios(
+  socios: Socio[],
+  hoy: string = getTodayISO()
+): { over15: number; over30: number; excludedCount: number } {
+  let over15 = 0;
+  let over30 = 0;
+  let excludedCount = 0;
+
+  for (const s of socios) {
+    const diff = diffDaysRelativeTo(s.fecha_vencimiento, hoy);
+    if (s.acepta_promociones === false) {
+      if (diff < -15) excludedCount++;
+      continue;
+    }
+    if (diff < -15) over15++;
+    if (diff < -30) over30++;
+  }
+
+  return { over15, over30, excludedCount };
 }

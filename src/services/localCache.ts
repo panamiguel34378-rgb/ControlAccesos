@@ -209,6 +209,7 @@ function toLightweightSocio(s: Socio): Socio {
     qr_token: s.qr_token,
     ficha_url: safeFicha,
     foto_url: safeFoto,
+    acepta_promociones: s.acepta_promociones !== false,
     created_at: s.created_at,
   };
 }
@@ -227,6 +228,22 @@ export function upsertCachedSocio(socio: Socio): void {
     ? current.map((s) => (s.id === socio.id ? socio : s))
     : [socio, ...current];
   saveCachedSocios(next);
+}
+
+export function removeCachedSocio(
+  socioId: string,
+  qrToken?: string | null,
+  fichaPath?: string | null
+): void {
+  const current = loadCachedSocios();
+  saveCachedSocios(current.filter((s) => s.id !== socioId));
+  memoryFotoById.delete(socioId);
+  if (qrToken) {
+    memoryFotoByToken.delete(qrToken);
+  }
+  if (fichaPath) {
+    memoryFichaByPath.delete(fichaPath);
+  }
 }
 
 export function loadCachedSocios(): Socio[] {
@@ -338,4 +355,17 @@ export function saveCachedFicha(fichaPath: string, dataUrl: string): void {
 export function loadCachedFicha(fichaPath: string): string | null {
   if (!fichaPath) return null;
   return memoryFichaByPath.get(fichaPath) || null;
+}
+
+export function removeCachedSocioPhoto(socioId: string, qrToken?: string | null): void {
+  memoryFotoById.delete(socioId);
+  if (qrToken) {
+    memoryFotoByToken.delete(qrToken);
+  }
+}
+
+export function removeCachedFicha(fichaPath?: string | null): void {
+  if (fichaPath) {
+    memoryFichaByPath.delete(fichaPath);
+  }
 }

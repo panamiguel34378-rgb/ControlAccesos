@@ -8,6 +8,7 @@ export interface Socio {
   qr_token: string;
   ficha_url?: string | null;
   foto_url?: string | null;
+  acepta_promociones?: boolean;
   created_at: string;
 }
 

@@ -143,6 +143,15 @@ export const LegalModal: React.FC<LegalModalProps> = ({
                 </p>
               </section>
 
+              <section className="space-y-1.5">
+                <h3 className="text-sm font-semibold text-zinc-100">
+                  4. Comunicaciones por WhatsApp y derecho de baja (Art. 27 Ley N° 25.326)
+                </h3>
+                <p>
+                  De conformidad con el <strong className="text-zinc-100">Artículo 27 de la Ley N° 25.326</strong>, el envío eventual de invitaciones o promociones de reactivación por WhatsApp cuenta con mecanismo de <strong className="text-zinc-100">baja inmediata (opt-out)</strong>: podés solicitar en cualquier momento dejar de recibir comunicaciones promocionales respondiendo por WhatsApp o pidiéndolo en recepción, quedando excluido de futuras campañas sin afectar tu condición ni historial de socio.
+                </p>
+              </section>
+
               <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3.5 text-xs text-zinc-400">
                 <p className="font-semibold text-zinc-200">
                   Órgano de Control — Ley N° 25.326 (República Argentina)

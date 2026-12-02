@@ -17,6 +17,7 @@ import {
   Info,
   Loader2,
   MessageCircle,
+  Pencil,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -30,7 +31,13 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { getFichaSignedUrl, resolveSocioPhotoUrl } from '../services/gymRepository';
+import {
+  computeSuggestedRenewalDate,
+  getFichaSignedUrl,
+  getRenewalActiveDaysWarning,
+  isSocioHistorico,
+  resolveSocioPhotoUrl,
+} from '../services/gymRepository';
 import { loadCachedSocioPhoto } from '../services/localCache';
 import { Acceso, MetodoPago, Pago, Socio } from '../types/gym';
 import {
@@ -55,7 +62,7 @@ import {
   compressSocioPhoto,
 } from '../utils/imageCompression';
 
-type StatusFilter = 'todos' | 'activos' | 'por_vencer' | 'vencidos';
+type StatusFilter = 'todos' | 'activos' | 'por_vencer' | 'vencidos' | 'historicos';
 
 interface ReceptionViewProps {
   socios: Socio[];
@@ -74,11 +81,26 @@ interface ReceptionViewProps {
     metodo: MetodoPago;
     fechaVencimiento?: string;
     registrarPagoHoy?: boolean;
+    aceptaPromociones?: boolean;
     fichaBlob?: Blob | null;
     fichaDataUrl?: string | null;
     fotoBlob?: Blob | null;
     fotoDataUrl?: string | null;
   }) => Promise<void>;
+  onUpdateSocio: (input: {
+    socio: Socio;
+    nombre: string;
+    telefono: string;
+    fechaVencimiento: string;
+    aceptaPromociones: boolean;
+    fotoBlob?: Blob | null;
+    fotoDataUrl?: string | null;
+    removeFoto?: boolean;
+    fichaBlob?: Blob | null;
+    fichaDataUrl?: string | null;
+    removeFicha?: boolean;
+  }) => Promise<Socio>;
+  onDeleteSocio: (socio: Socio) => Promise<void>;
   onRenewSocio: (input: {
     socio: Socio;
     monto: number;
@@ -152,6 +174,8 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   onOpenNewModal,
   onCloseNewModal,
   onCreateSocio,
+  onUpdateSocio,
+  onDeleteSocio,
   onRenewSocio,
   onUploadFicha,
   onUploadPhoto,
@@ -172,6 +196,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const [newMetodo, setNewMetodo] = useState<MetodoPago>('Efectivo');
   const [newFechaVencimiento, setNewFechaVencimiento] = useState(() => addDaysISO(today, 30));
   const [newRegistrarPago, setNewRegistrarPago] = useState(true);
+  const [newAceptaPromos, setNewAceptaPromos] = useState(true);
   const [newFoto, setNewFoto] = useState<CompressedImageResult | null>(null);
   const [newFotoCompressing, setNewFotoCompressing] = useState(false);
   const [newFicha, setNewFicha] = useState<CompressedImageResult | null>(null);
@@ -185,9 +210,33 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const [renewMonto, setRenewMonto] = useState(String(cuotaEstandar));
   const [renewMetodo, setRenewMetodo] = useState<MetodoPago>('Transferencia');
   const [renewFechaVencimiento, setRenewFechaVencimiento] = useState('');
+  const [renewActiveConfirmed, setRenewActiveConfirmed] = useState(false);
   const [renewSubmitting, setRenewSubmitting] = useState(false);
   const [renewError, setRenewError] = useState<string | null>(null);
   const renewInFlightRef = useRef(false);
+
+  // Edit Member Modal State
+  const [editTarget, setEditTarget] = useState<Socio | null>(null);
+  const [editNombre, setEditNombre] = useState('');
+  const [editTelefono, setEditTelefono] = useState('');
+  const [editFechaVencimiento, setEditFechaVencimiento] = useState('');
+  const [editAceptaPromos, setEditAceptaPromos] = useState(true);
+  const [editFotoPreview, setEditFotoPreview] = useState<string | null>(null);
+  const [editFotoNew, setEditFotoNew] = useState<CompressedImageResult | null>(null);
+  const [editRemoveFoto, setEditRemoveFoto] = useState(false);
+  const [editFotoCompressing, setEditFotoCompressing] = useState(false);
+  const [editFichaNew, setEditFichaNew] = useState<CompressedImageResult | null>(null);
+  const [editRemoveFicha, setEditRemoveFicha] = useState(false);
+  const [editFichaCompressing, setEditFichaCompressing] = useState(false);
+  const [editSubmitting, setEditSubmitting] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const editInFlightRef = useRef(false);
+
+  // Delete Member Confirmation Modal State
+  const [deleteTarget, setDeleteTarget] = useState<Socio | null>(null);
+  const [deleteSubmitting, setDeleteSubmitting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deleteInFlightRef = useRef(false);
 
   // Sync defaults when opening Nuevo Socio modal
   useEffect(() => {
@@ -195,6 +244,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       setNewMonto(String(cuotaEstandar));
       setNewFechaVencimiento(addDaysISO(getTodayISO(), 30));
       setNewRegistrarPago(true);
+      setNewAceptaPromos(true);
       setNewError(null);
     }
   }, [showNewModal, cuotaEstandar]);
@@ -234,13 +284,19 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     let activos = 0;
     let porVencer = 0;
     let vencidos = 0;
+    let historicos = 0;
 
     for (const s of socios) {
+      if (isSocioHistorico(s, today)) {
+        historicos++;
+        continue;
+      }
       const dias = diffDaysFromToday(s.fecha_vencimiento);
       if (dias >= 0) activos++;
       if (dias >= 1 && dias <= 3) porVencer++;
       if (dias < 0) vencidos++;
     }
+    const padronActualCount = socios.length - historicos;
 
     const validAccesos = accesos.filter((a) => a.permitido);
     let ingresosHoyCount = 0;
@@ -359,6 +415,8 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         activos,
         porVencer,
         vencidos,
+        historicos,
+        padronActualCount,
         ingresosHoyCount,
         totalCajaHoy: efectivoHoy + transferenciaHoy,
         efectivoHoy,
@@ -390,11 +448,17 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     const digitsQuery = sanitizePhone(deferredQuery);
 
     return socios.filter((s) => {
-      if (statusFilter !== 'todos') {
-        const dias = diffDaysFromToday(s.fecha_vencimiento);
-        if (statusFilter === 'activos' && dias < 0) return false;
-        if (statusFilter === 'por_vencer' && (dias < 0 || dias > 3)) return false;
-        if (statusFilter === 'vencidos' && dias >= 0) return false;
+      const isHist = isSocioHistorico(s, today);
+      if (statusFilter === 'historicos') {
+        if (!isHist) return false;
+      } else {
+        if (isHist) return false;
+        if (statusFilter !== 'todos') {
+          const dias = diffDaysFromToday(s.fecha_vencimiento);
+          if (statusFilter === 'activos' && dias < 0) return false;
+          if (statusFilter === 'por_vencer' && (dias < 0 || dias > 3)) return false;
+          if (statusFilter === 'vencidos' && dias >= 0) return false;
+        }
       }
 
       if (!q && !digitsQuery) return true;
@@ -402,7 +466,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       const phoneMatch = digitsQuery ? sanitizePhone(s.telefono).includes(digitsQuery) : false;
       return nameMatch || phoneMatch;
     });
-  }, [socios, deferredQuery, statusFilter]);
+  }, [socios, deferredQuery, statusFilter, today]);
 
   const visibleSocios = useMemo(
     () => filteredSocios.slice(0, visibleLimit),
@@ -503,6 +567,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         metodo: newMetodo,
         fechaVencimiento: newFechaVencimiento,
         registrarPagoHoy: newRegistrarPago,
+        aceptaPromociones: newAceptaPromos,
         fichaBlob: newFicha?.blob || null,
         fichaDataUrl: newFicha?.dataUrl || null,
         fotoBlob: newFoto?.blob || null,
@@ -514,6 +579,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       setNewMetodo('Efectivo');
       setNewFechaVencimiento(addDaysISO(getTodayISO(), 30));
       setNewRegistrarPago(true);
+      setNewAceptaPromos(true);
       setNewFoto(null);
       setNewFicha(null);
       onCloseNewModal();
@@ -526,11 +592,12 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   };
 
   const openRenewModal = (socio: Socio) => {
-    const baseDate = socio.fecha_vencimiento >= today ? socio.fecha_vencimiento : today;
+    const suggestion = computeSuggestedRenewalDate(socio.fecha_vencimiento, today);
     setRenewTarget(socio);
     setRenewMonto(String(cuotaEstandar));
     setRenewMetodo('Transferencia');
-    setRenewFechaVencimiento(addDaysISO(baseDate, 30));
+    setRenewFechaVencimiento(suggestion.suggestedDate);
+    setRenewActiveConfirmed(false);
     setRenewError(null);
   };
 
@@ -538,6 +605,14 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     e.preventDefault();
     if (!renewTarget || renewSubmitting || renewInFlightRef.current) return;
     setRenewError(null);
+
+    const activeWarning = getRenewalActiveDaysWarning(renewTarget.fecha_vencimiento, today);
+    if (activeWarning.hasActiveDays && !renewActiveConfirmed) {
+      setRenewError(
+        'Marcá la casilla de confirmación para cobrar y extender un pase que aún tiene días vigentes.'
+      );
+      return;
+    }
 
     const montoNum = Number(renewMonto);
     if (!Number.isFinite(montoNum) || montoNum < 0 || montoNum > 10_000_000) {
@@ -564,6 +639,133 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     } finally {
       renewInFlightRef.current = false;
       setRenewSubmitting(false);
+    }
+  };
+
+  const openEditModal = (socio: Socio) => {
+    setEditTarget(socio);
+    setEditNombre(socio.nombre);
+    setEditTelefono(socio.telefono);
+    setEditFechaVencimiento(socio.fecha_vencimiento);
+    setEditAceptaPromos(socio.acepta_promociones !== false);
+    setEditFotoNew(null);
+    setEditRemoveFoto(false);
+    setEditFichaNew(null);
+    setEditRemoveFicha(false);
+    setEditError(null);
+
+    const cachedPhoto = loadCachedSocioPhoto(socio.id, socio.qr_token);
+    setEditFotoPreview(cachedPhoto);
+    if (!cachedPhoto && socio.foto_url) {
+      void resolveSocioPhotoUrl(socio).then((url) => {
+        if (url) setEditFotoPreview(url);
+      });
+    }
+  };
+
+  const handleEditFotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setEditError(null);
+    setEditFotoCompressing(true);
+    try {
+      const compressed = await compressSocioPhoto(file);
+      setEditFotoNew(compressed);
+      setEditFotoPreview(compressed.dataUrl);
+      setEditRemoveFoto(false);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'No se pudo procesar la foto del socio.');
+    } finally {
+      setEditFotoCompressing(false);
+    }
+  };
+
+  const handleEditFichaChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setEditError(null);
+    setEditFichaCompressing(true);
+    try {
+      const compressed = await compressFichaImage(file);
+      setEditFichaNew(compressed);
+      setEditRemoveFicha(false);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'No se pudo procesar la ficha médica.');
+    } finally {
+      setEditFichaCompressing(false);
+    }
+  };
+
+  const handleEditSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTarget || editSubmitting || editInFlightRef.current) return;
+    setEditError(null);
+
+    const cleanNombre = sanitizeNombre(editNombre);
+    const cleanPhone = sanitizePhone(editTelefono);
+    if (cleanNombre.length < 2) {
+      setEditError('Ingresá el nombre completo del socio (mínimo 2 caracteres).');
+      return;
+    }
+    if (cleanPhone.length < 10 || cleanPhone.length > 15) {
+      setEditError('Ingresá un teléfono válido entre 10 y 15 dígitos.');
+      return;
+    }
+    if (!isValidISODate(editFechaVencimiento)) {
+      setEditError('Seleccioná una fecha de vencimiento válida.');
+      return;
+    }
+
+    editInFlightRef.current = true;
+    setEditSubmitting(true);
+    try {
+      const updated = await onUpdateSocio({
+        socio: editTarget,
+        nombre: cleanNombre,
+        telefono: cleanPhone,
+        fechaVencimiento: editFechaVencimiento,
+        aceptaPromociones: editAceptaPromos,
+        fotoBlob: editFotoNew?.blob || null,
+        fotoDataUrl: editFotoNew?.dataUrl || null,
+        removeFoto: editRemoveFoto,
+        fichaBlob: editFichaNew?.blob || null,
+        fichaDataUrl: editFichaNew?.dataUrl || null,
+        removeFicha: editRemoveFicha,
+      });
+      setEditTarget(null);
+      showToastMessage(`Datos de ${updated.nombre} actualizados.`);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'No se pudieron guardar los cambios.');
+    } finally {
+      editInFlightRef.current = false;
+      setEditSubmitting(false);
+    }
+  };
+
+  const openDeleteModal = (socio: Socio) => {
+    setDeleteTarget(socio);
+    setDeleteError(null);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || deleteSubmitting || deleteInFlightRef.current) return;
+    setDeleteError(null);
+    deleteInFlightRef.current = true;
+    setDeleteSubmitting(true);
+    try {
+      const deletedName = deleteTarget.nombre;
+      await onDeleteSocio(deleteTarget);
+      if (editTarget?.id === deleteTarget.id) setEditTarget(null);
+      if (renewTarget?.id === deleteTarget.id) setRenewTarget(null);
+      setDeleteTarget(null);
+      showToastMessage(`Socio ${deletedName} eliminado.`);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'No se pudo eliminar el socio.');
+    } finally {
+      deleteInFlightRef.current = false;
+      setDeleteSubmitting(false);
     }
   };
 
@@ -722,12 +924,13 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     }
   };
 
-  const renewPreviewDate = renewTarget
-    ? addDaysISO(
-        renewTarget.fecha_vencimiento >= today ? renewTarget.fecha_vencimiento : today,
-        30
-      )
-    : '';
+  const renewSuggestion = renewTarget
+    ? computeSuggestedRenewalDate(renewTarget.fecha_vencimiento, today)
+    : null;
+  const renewPreviewDate = renewSuggestion?.suggestedDate || '';
+  const renewActiveWarning = renewTarget
+    ? getRenewalActiveDaysWarning(renewTarget.fecha_vencimiento, today)
+    : null;
 
   return (
     <div className="space-y-6">
@@ -1012,9 +1215,23 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               Socios y Accesos
             </h2>
           </div>
-          <span className="text-xs text-zinc-400 tabular-nums">
-            {socios.length} socios registrados
-          </span>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400 tabular-nums">
+            <span>{summary.padronActualCount} en padrón actual</span>
+            {summary.historicos > 0 && (
+              <>
+                <span aria-hidden="true" className="text-zinc-700">·</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleFilterChange(statusFilter === 'historicos' ? 'todos' : 'historicos')
+                  }
+                  className="text-zinc-500 underline-offset-2 hover:text-zinc-300 hover:underline"
+                >
+                  {summary.historicos} históricos (+60d)
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -1029,7 +1246,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 {loading ? '—' : summary.activos}
               </p>
               <p className="mt-1 text-xs text-zinc-500 tabular-nums">
-                de {socios.length} totales
+                de {summary.padronActualCount} actuales
               </p>
             </div>
 
@@ -1207,10 +1424,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
             >
               {(
                 [
-                  { id: 'todos', label: `Todos (${socios.length})` },
+                  { id: 'todos', label: `Todos (${summary.padronActualCount})` },
                   { id: 'activos', label: `Activos (${summary.activos})` },
                   { id: 'por_vencer', label: `Por vencer (${summary.porVencer})` },
                   { id: 'vencidos', label: `Vencidos (${summary.vencidos})` },
+                  { id: 'historicos', label: `Históricos (+60d vencidos) (${summary.historicos})` },
                 ] as const
               ).map((tab) => (
                 <button
@@ -1447,6 +1665,27 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                 <span>{isUploadingFicha ? 'Subiendo...' : 'Subir Ficha'}</span>
                               </button>
                             )}
+
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(socio)}
+                              title={`Editar datos de ${socio.nombre}`}
+                              aria-label={`Editar socio ${socio.nombre}`}
+                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white whitespace-nowrap shrink-0"
+                            >
+                              <Pencil className="h-3.5 w-3.5 text-zinc-400" />
+                              <span>Editar</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => openDeleteModal(socio)}
+                              title={`Eliminar socio ${socio.nombre}`}
+                              aria-label={`Eliminar socio ${socio.nombre}`}
+                              className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-red-500/50 hover:bg-red-500/10 hover:text-red-400 shrink-0"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -1603,6 +1842,25 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                             <span>Copiar Carnet</span>
                           </>
                         )}
+                      </button>
+                    </div>
+
+                    <div className="mt-2 grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(socio)}
+                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200"
+                      >
+                        <Pencil className="h-3.5 w-3.5 text-zinc-400" />
+                        <span>Editar</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openDeleteModal(socio)}
+                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-red-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Eliminar socio</span>
                       </button>
                     </div>
                   </div>
@@ -1900,6 +2158,24 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 )}
               </div>
 
+              {/* WhatsApp Promos Opt-in Switch */}
+              <label className="flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-3">
+                <div className="min-w-0">
+                  <span className="block text-xs font-medium text-zinc-200">
+                    Acepta promociones por WhatsApp
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-zinc-500">
+                    Si está desactivado, no aparecerá en campañas de reactivación (Ley 25.326).
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={newAceptaPromos}
+                  onChange={(e) => setNewAceptaPromos(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-zinc-700 bg-zinc-900 text-emerald-500 focus:ring-emerald-500"
+                />
+              </label>
+
               <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-xs text-zinc-400">
                 Vencimiento asignado:{' '}
                 <strong className="font-mono text-emerald-400 tabular-nums">
@@ -1949,7 +2225,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
           aria-modal="true"
           aria-labelledby="renew-member-title"
         >
-          <div className="w-full max-w-md rounded-t-2xl border border-zinc-800 bg-zinc-900 p-6 sm:rounded-2xl">
+          <div className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-zinc-800 bg-zinc-900 p-6 sm:rounded-2xl">
             <div className="flex items-center justify-between">
               <h2 id="renew-member-title" className="font-display text-2xl font-bold text-zinc-100">
                 Renovar Cuota
@@ -1976,6 +2252,27 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               </p>
             </div>
 
+            {renewActiveWarning?.hasActiveDays && renewActiveWarning.message && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-200"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <p className="leading-relaxed">{renewActiveWarning.message}</p>
+                </div>
+                <label className="mt-3 flex cursor-pointer items-start gap-2.5 border-t border-amber-500/20 pt-2.5 font-medium text-amber-100">
+                  <input
+                    type="checkbox"
+                    checked={renewActiveConfirmed}
+                    onChange={(e) => setRenewActiveConfirmed(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-amber-400 bg-zinc-950 text-amber-500 focus:ring-amber-500"
+                  />
+                  <span>Confirmo que quiero cobrar y extender la cuota desde esa fecha.</span>
+                </label>
+              </div>
+            )}
+
             <form onSubmit={handleRenewSubmit} className="mt-4 space-y-4">
               <div>
                 <label htmlFor="renew-vencimiento" className="block text-xs font-medium text-zinc-300">
@@ -1993,7 +2290,9 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                   />
                 </div>
                 <p className="mt-1 text-xs text-zinc-500">
-                  Sugerido +30 días ({formatDateAR(renewPreviewDate)}). Podés editarla manualmente.
+                  {renewSuggestion?.mode === 'from_previous'
+                    ? `Sugerido +30 días desde vencimiento anterior (${formatDateAR(renewPreviewDate)}). Podés editarla manualmente.`
+                    : `Vencido hace +30d: sugerido +30 días desde hoy (${formatDateAR(renewPreviewDate)}). Podés editarla manualmente.`}
                 </p>
               </div>
 
@@ -2059,13 +2358,361 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={renewSubmitting}
-                  className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
+                  disabled={
+                    renewSubmitting ||
+                    Boolean(renewActiveWarning?.hasActiveDays && !renewActiveConfirmed)
+                  }
+                  className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-50"
                 >
                   {renewSubmitting ? 'Renovando...' : 'Confirmar Pago'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Editar Socio */}
+      {editTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-member-title"
+        >
+          <div className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-zinc-800 bg-zinc-900 p-6 sm:rounded-2xl">
+            <div className="flex items-center justify-between">
+              <h2 id="edit-member-title" className="font-display text-2xl font-bold text-zinc-100">
+                Editar Socio
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditTarget(null)}
+                aria-label="Cerrar modal"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleEditSubmit} className="mt-5 space-y-4">
+              <div>
+                <label htmlFor="edit-nombre" className="block text-xs font-medium text-zinc-300">
+                  Nombre completo
+                </label>
+                <input
+                  id="edit-nombre"
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={100}
+                  value={editNombre}
+                  onChange={(e) => setEditNombre(e.target.value)}
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="edit-telefono" className="block text-xs font-medium text-zinc-300">
+                  Teléfono / WhatsApp
+                </label>
+                <input
+                  id="edit-telefono"
+                  type="tel"
+                  required
+                  maxLength={20}
+                  value={editTelefono}
+                  onChange={(e) => setEditTelefono(e.target.value)}
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="edit-vencimiento" className="block text-xs font-medium text-zinc-300">
+                  Fecha de vencimiento
+                </label>
+                <div className="relative mt-1.5">
+                  <Calendar className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    id="edit-vencimiento"
+                    type="date"
+                    required
+                    value={editFechaVencimiento}
+                    onChange={(e) => setEditFechaVencimiento(e.target.value)}
+                    className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-10 pr-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
+                  />
+                </div>
+              </div>
+
+              {/* Edit Profile Photo */}
+              <div>
+                <span className="block text-xs font-medium text-zinc-300">Foto de perfil</span>
+                {(editFotoNew || (!editRemoveFoto && (editFotoPreview || editTarget.foto_url))) ? (
+                  <div className="mt-1.5 flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
+                    <div className="flex min-w-0 items-center gap-3">
+                      {editFotoNew?.dataUrl || editFotoPreview ? (
+                        <img
+                          src={editFotoNew?.dataUrl || editFotoPreview || ''}
+                          alt={editNombre || editTarget.nombre}
+                          referrerPolicy="no-referrer"
+                          className="h-11 w-11 shrink-0 rounded-full border border-emerald-500/40 object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900">
+                          <User className="h-4 w-4 text-emerald-400" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-medium text-zinc-200">
+                          {editFotoNew ? `Nueva foto (${editFotoNew.sizeKB} KB)` : 'Foto actual cargada'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <label className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border border-zinc-700 px-2.5 text-xs font-medium text-zinc-200 hover:border-emerald-500/60">
+                        <Camera className="h-3.5 w-3.5 text-emerald-400" />
+                        <span>Cambiar</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="user"
+                          onChange={handleEditFotoChange}
+                          className="sr-only"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditFotoNew(null);
+                          setEditFotoPreview(null);
+                          setEditRemoveFoto(true);
+                        }}
+                        aria-label="Quitar foto del socio"
+                        className="flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <label className="mt-1.5 flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-3 text-xs font-medium text-zinc-300 hover:border-emerald-500/60">
+                    {editFotoCompressing ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                        <span>Comprimiendo foto...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Camera className="h-4 w-4 text-zinc-400" />
+                        <span>Subir foto del socio</span>
+                      </>
+                    )}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="user"
+                      onChange={handleEditFotoChange}
+                      className="sr-only"
+                    />
+                  </label>
+                )}
+              </div>
+
+              {/* Edit Medical Waiver / Ficha */}
+              <div>
+                <span className="block text-xs font-medium text-zinc-300">Ficha médica / Deslinde</span>
+                {(editFichaNew || (!editRemoveFicha && editTarget.ficha_url)) ? (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
+                    <span className="truncate text-xs font-medium text-zinc-200">
+                      {editFichaNew
+                        ? `Nueva ficha (${editFichaNew.sizeKB} KB)`
+                        : `Archivo: ${editTarget.ficha_url}`}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {editTarget.ficha_url && !editFichaNew && (
+                        <button
+                          type="button"
+                          onClick={() => handleViewFicha(editTarget)}
+                          className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-zinc-700 px-2.5 text-xs font-medium text-emerald-300"
+                        >
+                          <FileText className="h-3.5 w-3.5" />
+                          <span>Ver</span>
+                        </button>
+                      )}
+                      <label className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border border-zinc-700 px-2.5 text-xs font-medium text-zinc-200 hover:border-emerald-500/60">
+                        <Upload className="h-3.5 w-3.5 text-emerald-400" />
+                        <span>Cambiar</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          onChange={handleEditFichaChange}
+                          className="sr-only"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditFichaNew(null);
+                          setEditRemoveFicha(true);
+                        }}
+                        aria-label="Quitar ficha médica"
+                        className="flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <label className="mt-1.5 flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-3 text-xs font-medium text-zinc-300 hover:border-emerald-500/60">
+                    {editFichaCompressing ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                        <span>Comprimiendo ficha...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="h-4 w-4 text-zinc-400" />
+                        <span>Subir ficha médica</span>
+                      </>
+                    )}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handleEditFichaChange}
+                      className="sr-only"
+                    />
+                  </label>
+                )}
+              </div>
+
+              {/* Opt-in Switch */}
+              <label className="flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-3">
+                <div className="min-w-0">
+                  <span className="block text-xs font-medium text-zinc-200">
+                    Acepta promociones por WhatsApp
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-zinc-500">
+                    Controla la inclusión en campañas de reactivación (Ley 25.326).
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={editAceptaPromos}
+                  onChange={(e) => setEditAceptaPromos(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-zinc-700 bg-zinc-900 text-emerald-500 focus:ring-emerald-500"
+                />
+              </label>
+
+              {editError && (
+                <p role="alert" className="text-xs text-red-400">
+                  {editError}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => openDeleteModal(editTarget)}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 text-xs font-semibold text-red-300 hover:bg-red-500/20"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Eliminar socio</span>
+                </button>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditTarget(null)}
+                    className="min-h-[44px] rounded-lg border border-zinc-700 px-4 text-sm font-medium text-zinc-300 hover:bg-zinc-800"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={editSubmitting || editFotoCompressing || editFichaCompressing}
+                    className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
+                  >
+                    {editSubmitting ? 'Guardando...' : 'Guardar Cambios'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirmar Eliminación de Socio */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-[60] flex items-end justify-center bg-black/80 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-member-title"
+        >
+          <div className="w-full max-w-md rounded-t-2xl border border-zinc-800 bg-zinc-900 p-6 sm:rounded-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-red-400">
+                <AlertTriangle className="h-5 w-5 shrink-0" />
+                <h2 id="delete-member-title" className="font-display text-xl font-bold text-zinc-100">
+                  Eliminar Socio
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                aria-label="Cerrar confirmación"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 rounded-lg border border-red-500/30 bg-red-500/10 p-3.5 text-xs text-red-200">
+              <p className="font-semibold text-white">{deleteTarget.nombre}</p>
+              <p className="mt-1 font-mono text-zinc-300 tabular-nums">
+                {deleteTarget.telefono} · Vence {formatDateAR(deleteTarget.fecha_vencimiento)}
+              </p>
+              <p className="mt-2 leading-relaxed text-red-200/90">
+                Esta acción eliminará al socio de forma permanente junto con su foto y ficha médica almacenadas. Usala únicamente para corregir altas cargadas por error.
+              </p>
+            </div>
+
+            {deleteError && (
+              <p role="alert" className="mt-3 text-xs text-red-400">
+                {deleteError}
+              </p>
+            )}
+
+            <div className="mt-5 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={deleteSubmitting}
+                className="min-h-[44px] rounded-lg border border-zinc-700 px-4 text-sm font-medium text-zinc-300 hover:bg-zinc-800"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                disabled={deleteSubmitting}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-red-600 px-5 text-sm font-semibold text-white transition-colors hover:bg-red-500 disabled:opacity-60"
+              >
+                {deleteSubmitting ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Eliminando...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="h-4 w-4" />
+                    <span>Eliminar definitivamente</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -12,11 +12,13 @@ create table if not exists public.socios (
   qr_token text unique not null default replace(gen_random_uuid()::text, '-', ''),
   ficha_url text,
   foto_url text,
+  acepta_promociones boolean not null default true,
   created_at timestamptz not null default now()
 );
 
 alter table public.socios add column if not exists ficha_url text;
 alter table public.socios add column if not exists foto_url text;
+alter table public.socios add column if not exists acepta_promociones boolean not null default true;
 
 create index if not exists idx_socios_qr_token on public.socios (qr_token);
 create index if not exists idx_socios_fecha_vencimiento on public.socios (fecha_vencimiento);
@@ -61,6 +63,11 @@ create policy "Admin autenticado inserta socios"
 
 create policy "Admin autenticado actualiza socios"
   on public.socios for update
+  to authenticated
+  using (true);
+
+create policy "Admin autenticado elimina socios"
+  on public.socios for delete
   to authenticated
   using (true);
 
@@ -132,6 +139,11 @@ create policy "Admin autenticado actualiza fichas medicas"
   to authenticated
   using (bucket_id = 'fichas-medicas');
 
+create policy "Admin autenticado elimina fichas medicas"
+  on storage.objects for delete
+  to authenticated
+  using (bucket_id = 'fichas-medicas');
+
 -- 7. Storage privado para Fotos de Socios (identidad en Control de Acceso)
 insert into storage.buckets (id, name, public)
 values ('fotos-socios', 'fotos-socios', false)
@@ -149,6 +161,11 @@ create policy "Admin autenticado sube fotos socios"
 
 create policy "Admin autenticado actualiza fotos socios"
   on storage.objects for update
+  to authenticated
+  using (bucket_id = 'fotos-socios');
+
+create policy "Admin autenticado elimina fotos socios"
+  on storage.objects for delete
   to authenticated
   using (bucket_id = 'fotos-socios');
 

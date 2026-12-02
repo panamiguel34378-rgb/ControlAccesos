@@ -505,4 +505,191 @@ describe('gymRepository — reglas de negocio, control de acceso y resiliencia',
       expect(outcome.acceso?.id).toMatch(/^acc-/);
     });
   });
+
+  describe('4. Edición, Eliminación, Históricos (+60d), Renovación por Ciclo y Opt-out Ley 25.326', () => {
+    it('edita datos completos de un socio y elimina socios con limpieza de caché y Storage', async () => {
+      const repo = await import('../gymRepository');
+      const localCache = await import('../localCache');
+      const today = getTodayISO();
+
+      const { socio } = await repo.createSocioWithPayment({
+        nombre: 'Sofía   Castro',
+        telefono: '5491144445555',
+        monto: 31000,
+        metodo: 'Efectivo',
+        fechaVencimiento: addDaysISO(today, 20),
+        registrarPagoHoy: true,
+        aceptaPromociones: true,
+        fotoDataUrl: 'data:image/jpeg;base64,fake-foto',
+      });
+
+      const updated = await repo.updateSocio({
+        socio,
+        nombre: 'Sofía   Castro   López',
+        telefono: '+54 9 11 6666-7777',
+        fechaVencimiento: addDaysISO(today, 35),
+        aceptaPromociones: false,
+        removeFoto: true,
+      });
+
+      expect(updated.nombre).toBe('Sofía Castro López');
+      expect(updated.telefono).toBe('5491166667777');
+      expect(updated.fecha_vencimiento).toBe(addDaysISO(today, 35));
+      expect(updated.acepta_promociones).toBe(false);
+      expect(updated.foto_url).toBeNull();
+      expect(localCache.loadCachedSocioPhoto(socio.id, socio.qr_token)).toBeNull();
+
+      await repo.deleteSocio(updated);
+      const afterDelete = await repo.fetchGymDashboardData();
+      expect(afterDelete.socios.some((s) => s.id === socio.id)).toBe(false);
+      expect(localCache.loadCachedSocios().some((s) => s.id === socio.id)).toBe(false);
+    });
+
+    it('elimina socio en Supabase limpiando foto y ficha en Storage', async () => {
+      const removedFromBuckets: Array<{ bucket: string; paths: string[] }> = [];
+      let deletedRowId: string | null = null;
+
+      supabaseMockState.isSupabaseConfigured = true;
+      supabaseMockState.supabase = {
+        storage: {
+          from: (bucket: string) => ({
+            remove: async (paths: string[]) => {
+              removedFromBuckets.push({ bucket, paths });
+              return { data: [], error: null };
+            },
+          }),
+        },
+        from: (table: string) => {
+          if (table === 'socios') {
+            return {
+              delete: () => ({
+                eq: async (_col: string, id: string) => {
+                  deletedRowId = id;
+                  return { error: null };
+                },
+              }),
+            };
+          }
+          return {};
+        },
+      };
+
+      const repo = await import('../gymRepository');
+      const socioTarget: Socio = {
+        id: 'soc-del-sb-1',
+        nombre: 'Lucas Error',
+        telefono: '5491100011122',
+        fecha_vencimiento: getTodayISO(),
+        qr_token: 'tok-del-1',
+        foto_url: 'fotos-socios:soc-del-sb-1.jpg',
+        ficha_url: 'soc-del-sb-1.jpg',
+        created_at: '2026-11-01T10:00:00.000Z',
+      };
+
+      await repo.deleteSocio(socioTarget);
+
+      expect(deletedRowId).toBe('soc-del-sb-1');
+      expect(removedFromBuckets).toEqual([
+        { bucket: 'fotos-socios', paths: ['soc-del-sb-1.jpg'] },
+        { bucket: 'fichas-medicas', paths: ['soc-del-sb-1.jpg'] },
+      ]);
+    });
+
+    it('clasifica socios con > 60 días vencidos como históricos y los reactiva al renovar', async () => {
+      const repo = await import('../gymRepository');
+      const hoy = '2026-12-02';
+
+      const vencido60 = { fecha_vencimiento: addDaysISO(hoy, -60) };
+      const vencido61 = { fecha_vencimiento: addDaysISO(hoy, -61) };
+      const vencido15 = { fecha_vencimiento: addDaysISO(hoy, -15) };
+      const activo = { fecha_vencimiento: addDaysISO(hoy, 10) };
+
+      expect(repo.isSocioHistorico(vencido60, hoy)).toBe(false);
+      expect(repo.isSocioHistorico(vencido61, hoy)).toBe(true);
+      expect(repo.isSocioHistorico(vencido15, hoy)).toBe(false);
+      expect(repo.isSocioHistorico(activo, hoy)).toBe(false);
+
+      const renovado = { fecha_vencimiento: addDaysISO(hoy, 30) };
+      expect(repo.isSocioHistorico(renovado, hoy)).toBe(false);
+    });
+
+    it('calcula renovación manteniendo ciclo mensual y alerta si aún tiene días vigentes', async () => {
+      const repo = await import('../gymRepository');
+      const hoy = '2026-12-02';
+
+      // Active with 5 days left -> +30d from previous fecha_vencimiento + warning
+      const activeExpiry = addDaysISO(hoy, 5); // 2026-12-07
+      const activeSuggested = repo.computeSuggestedRenewalDate(activeExpiry, hoy);
+      expect(activeSuggested.mode).toBe('from_previous');
+      expect(activeSuggested.diasRestantes).toBe(5);
+      expect(activeSuggested.suggestedDate).toBe(addDaysISO(activeExpiry, 30));
+
+      const activeWarning = repo.getRenewalActiveDaysWarning(activeExpiry, hoy);
+      expect(activeWarning.hasActiveDays).toBe(true);
+      expect(activeWarning.diasRestantes).toBe(5);
+      expect(activeWarning.message).toContain('5 días vigentes');
+      expect(activeWarning.message).toContain('07/12/2026');
+
+      // Overdue < 30 days (-10d) -> +30d from previous fecha_vencimiento, no warning
+      const recentExpired = addDaysISO(hoy, -10);
+      const recentSuggested = repo.computeSuggestedRenewalDate(recentExpired, hoy);
+      expect(recentSuggested.mode).toBe('from_previous');
+      expect(recentSuggested.suggestedDate).toBe(addDaysISO(recentExpired, 30));
+      expect(repo.getRenewalActiveDaysWarning(recentExpired, hoy).hasActiveDays).toBe(false);
+
+      // Overdue >= 30 days (-30d and -45d) -> +30d from hoy
+      const oldExpired30 = addDaysISO(hoy, -30);
+      const oldSuggested30 = repo.computeSuggestedRenewalDate(oldExpired30, hoy);
+      expect(oldSuggested30.mode).toBe('from_today');
+      expect(oldSuggested30.suggestedDate).toBe(addDaysISO(hoy, 30));
+
+      const oldExpired45 = addDaysISO(hoy, -45);
+      const oldSuggested45 = repo.computeSuggestedRenewalDate(oldExpired45, hoy);
+      expect(oldSuggested45.mode).toBe('from_today');
+      expect(oldSuggested45.suggestedDate).toBe(addDaysISO(hoy, 30));
+    });
+
+    it('excluye de campañas de WhatsApp a socios con acepta_promociones = false (opt-out Ley 25.326)', async () => {
+      const repo = await import('../gymRepository');
+      const hoy = '2026-12-02';
+
+      const socios: Socio[] = [
+        {
+          id: 'c1',
+          nombre: 'Inactivo Acepta',
+          telefono: '5491111111111',
+          fecha_vencimiento: addDaysISO(hoy, -20),
+          qr_token: 'tok-c1',
+          acepta_promociones: true,
+          created_at: '2026-10-01T10:00:00.000Z',
+        },
+        {
+          id: 'c2',
+          nombre: 'Inactivo OptOut',
+          telefono: '5491122222222',
+          fecha_vencimiento: addDaysISO(hoy, -35),
+          qr_token: 'tok-c2',
+          acepta_promociones: false,
+          created_at: '2026-09-01T10:00:00.000Z',
+        },
+        {
+          id: 'c3',
+          nombre: 'Inactivo Viejo',
+          telefono: '5491133333333',
+          fecha_vencimiento: addDaysISO(hoy, -40),
+          qr_token: 'tok-c3',
+          created_at: '2026-09-01T10:00:00.000Z',
+        },
+      ];
+
+      const over15 = repo.filterSociosParaCampana(socios, 15, '', hoy);
+      expect(over15.map((x) => x.socio.id)).toEqual(['c1', 'c3']);
+
+      const counts = repo.countCampaignSocios(socios, hoy);
+      expect(counts).toEqual({ over15: 2, over30: 1, excludedCount: 1 });
+
+      const updatedOptOut = await repo.updateSocioPromociones(socios[0], false);
+      expect(updatedOptOut.acepta_promociones).toBe(false);
+    });
+  });
 });

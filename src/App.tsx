@@ -19,11 +19,14 @@ import { TotemView } from './components/TotemView';
 import {
   commitRescanDecision,
   createSocioWithPayment,
+  deleteSocio,
   evaluateTotemScan,
   fetchGymDashboardData,
   getActiveSession,
   renewSocioMembership,
   signOutAdmin,
+  updateSocio,
+  updateSocioPromociones,
   uploadSocioFicha,
   uploadSocioPhoto,
 } from './services/gymRepository';
@@ -149,6 +152,7 @@ export default function App() {
     metodo: MetodoPago;
     fechaVencimiento?: string;
     registrarPagoHoy?: boolean;
+    aceptaPromociones?: boolean;
     fichaBlob?: Blob | null;
     fichaDataUrl?: string | null;
     fotoBlob?: Blob | null;
@@ -159,6 +163,34 @@ export default function App() {
     if (pago) {
       setPagos((prev) => [pago, ...prev]);
     }
+  };
+
+  const handleUpdateSocio = async (input: {
+    socio: Socio;
+    nombre: string;
+    telefono: string;
+    fechaVencimiento: string;
+    aceptaPromociones: boolean;
+    fotoBlob?: Blob | null;
+    fotoDataUrl?: string | null;
+    removeFoto?: boolean;
+    fichaBlob?: Blob | null;
+    fichaDataUrl?: string | null;
+    removeFicha?: boolean;
+  }) => {
+    const updated = await updateSocio(input);
+    setSocios((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    return updated;
+  };
+
+  const handleDeleteSocio = async (socio: Socio) => {
+    await deleteSocio(socio);
+    setSocios((prev) => prev.filter((s) => s.id !== socio.id));
+  };
+
+  const handleOptOutPromo = async (socio: Socio) => {
+    const updated = await updateSocioPromociones(socio, false);
+    setSocios((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
   };
 
   const handleUploadFicha = async (input: {
@@ -395,6 +427,8 @@ export default function App() {
             onOpenNewModal={() => setShowNewModal(true)}
             onCloseNewModal={() => setShowNewModal(false)}
             onCreateSocio={handleCreateSocio}
+            onUpdateSocio={handleUpdateSocio}
+            onDeleteSocio={handleDeleteSocio}
             onRenewSocio={handleRenewSocio}
             onUploadFicha={handleUploadFicha}
             onUploadPhoto={handleUploadPhoto}
@@ -415,6 +449,7 @@ export default function App() {
             socios={socios}
             accesos={accesos}
             gymName={gymSettings.gymName}
+            onOptOutPromo={handleOptOutPromo}
           />
         )}
       </main>

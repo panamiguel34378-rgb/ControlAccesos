@@ -1,25 +1,26 @@
 import React, { useMemo, useState } from 'react';
 import {
+  BellOff,
   Check,
   Clock,
+  Loader2,
   MessageCircle,
   Search,
   Sparkles,
   UserCheck,
 } from 'lucide-react';
-import { Acceso, Socio } from '../types/gym';
 import {
-  buildWhatsAppUrl,
-  diffDaysFromToday,
-  formatDateAR,
-  normalizeSearchText,
-  sanitizePhone,
-} from '../utils/dates';
+  countCampaignSocios,
+  filterSociosParaCampana,
+} from '../services/gymRepository';
+import { Acceso, Socio } from '../types/gym';
+import { buildWhatsAppUrl, formatDateAR } from '../utils/dates';
 
 interface CampaignsViewProps {
   socios: Socio[];
   accesos?: Acceso[];
   gymName?: string;
+  onOptOutPromo?: (socio: Socio) => Promise<void>;
 }
 
 type InactivityThreshold = 15 | 30;
@@ -27,6 +28,7 @@ type InactivityThreshold = 15 | 30;
 export const CampaignsView: React.FC<CampaignsViewProps> = ({
   socios,
   gymName = 'Nitrix',
+  onOptOutPromo,
 }) => {
   const [minDaysOverdue, setMinDaysOverdue] = useState<InactivityThreshold>(15);
   const [searchQuery, setSearchQuery] = useState('');
@@ -35,38 +37,15 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
     `¡Hola {nombre}! Te extrañamos en ${gymName}. Volvé esta semana con {promo} y retomá tu entrenamiento. ¡Escribinos y te reactivamos el pase!`
   );
   const [sentIds, setSentIds] = useState<Record<string, boolean>>({});
+  const [optingOutId, setOptingOutId] = useState<string | null>(null);
+  const [optOutError, setOptOutError] = useState<string | null>(null);
 
-  const inactiveList = useMemo(() => {
-    const q = normalizeSearchText(searchQuery);
-    const digits = sanitizePhone(searchQuery);
+  const inactiveList = useMemo(
+    () => filterSociosParaCampana(socios, minDaysOverdue, searchQuery),
+    [socios, minDaysOverdue, searchQuery]
+  );
 
-    const items: Array<{ socio: Socio; dias: number }> = [];
-    for (const socio of socios) {
-      const diff = diffDaysFromToday(socio.fecha_vencimiento);
-      if (diff < -minDaysOverdue) {
-        if (q || digits) {
-          const nameHit = q ? normalizeSearchText(socio.nombre).includes(q) : false;
-          const phoneHit = digits ? sanitizePhone(socio.telefono).includes(digits) : false;
-          if (!nameHit && !phoneHit) continue;
-        }
-        items.push({ socio, dias: Math.abs(diff) });
-      }
-    }
-
-    items.sort((a, b) => a.dias - b.dias);
-    return items;
-  }, [socios, minDaysOverdue, searchQuery]);
-
-  const counts = useMemo(() => {
-    let over15 = 0;
-    let over30 = 0;
-    for (const s of socios) {
-      const diff = diffDaysFromToday(s.fecha_vencimiento);
-      if (diff < -15) over15++;
-      if (diff < -30) over30++;
-    }
-    return { over15, over30 };
-  }, [socios]);
+  const counts = useMemo(() => countCampaignSocios(socios), [socios]);
 
   const renderMessageForSocio = (socio: Socio, dias: number): string => {
     const firstName = socio.nombre.split(' ')[0] || socio.nombre;
@@ -75,6 +54,23 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
       .replace(/\{dias\}/g, String(dias))
       .replace(/\{vencimiento\}/g, formatDateAR(socio.fecha_vencimiento))
       .replace(/\{promo\}/g, promoText.trim() || 'beneficio especial de reactivación');
+  };
+
+  const handleOptOut = async (socio: Socio) => {
+    if (!onOptOutPromo || optingOutId) return;
+    setOptOutError(null);
+    setOptingOutId(socio.id);
+    try {
+      await onOptOutPromo(socio);
+    } catch (err) {
+      setOptOutError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo dar de baja de promociones.'
+      );
+    } finally {
+      setOptingOutId(null);
+    }
   };
 
   return (
@@ -174,22 +170,34 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
             />
           </div>
-          <span className="font-mono text-xs text-zinc-400 tabular-nums">
-            {inactiveList.length} socios para reactivar
-          </span>
+          <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-zinc-400 tabular-nums">
+            <span>{inactiveList.length} socios para reactivar</span>
+            {counts.excludedCount > 0 && (
+              <span className="text-zinc-500">
+                · {counts.excludedCount} excluidos (opt-out)
+              </span>
+            )}
+          </div>
         </div>
+
+        {optOutError && (
+          <p role="alert" className="mt-3 text-xs text-red-400">
+            {optOutError}
+          </p>
+        )}
 
         {/* Audience List */}
         <div className="divide-y divide-zinc-800/80">
           {inactiveList.length === 0 ? (
             <div className="py-10 text-center text-sm text-zinc-400">
-              No hay socios inactivos con más de {minDaysOverdue} días de vencimiento.
+              No hay socios inactivos habilitados para promociones con más de {minDaysOverdue} días de vencimiento.
             </div>
           ) : (
             inactiveList.slice(0, 60).map(({ socio, dias }) => {
               const previewMsg = renderMessageForSocio(socio, dias);
               const waLink = buildWhatsAppUrl(socio.telefono, previewMsg);
               const isSent = Boolean(sentIds[socio.id]);
+              const isOptingOut = optingOutId === socio.id;
 
               return (
                 <div
@@ -212,31 +220,50 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                     <p className="mt-1 truncate text-xs text-zinc-500">{previewMsg}</p>
                   </div>
 
-                  <a
-                    href={waLink}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() =>
-                      setSentIds((prev) => ({ ...prev, [socio.id]: true }))
-                    }
-                    className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                      isSent
-                        ? 'border border-zinc-700 bg-zinc-950 text-zinc-300'
-                        : 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
-                    }`}
-                  >
-                    {isSent ? (
-                      <>
-                        <Check className="h-4 w-4 text-emerald-400" />
-                        <span>Enviado · Reenviar</span>
-                      </>
-                    ) : (
-                      <>
-                        <MessageCircle className="h-4 w-4" />
-                        <span>Enviar WhatsApp</span>
-                      </>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {onOptOutPromo && (
+                      <button
+                        type="button"
+                        disabled={isOptingOut}
+                        onClick={() => handleOptOut(socio)}
+                        title="Excluir de campañas de WhatsApp sin borrar al socio (Ley 25.326)"
+                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-400 transition-colors hover:border-red-500/40 hover:text-red-300 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {isOptingOut ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <BellOff className="h-3.5 w-3.5" />
+                        )}
+                        <span>Dar de baja de promos</span>
+                      </button>
                     )}
-                  </a>
+
+                    <a
+                      href={waLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() =>
+                        setSentIds((prev) => ({ ...prev, [socio.id]: true }))
+                      }
+                      className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        isSent
+                          ? 'border border-zinc-700 bg-zinc-950 text-zinc-300'
+                          : 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
+                      }`}
+                    >
+                      {isSent ? (
+                        <>
+                          <Check className="h-4 w-4 text-emerald-400" />
+                          <span>Enviado · Reenviar</span>
+                        </>
+                      ) : (
+                        <>
+                          <MessageCircle className="h-4 w-4" />
+                          <span>Enviar WhatsApp</span>
+                        </>
+                      )}
+                    </a>
+                  </div>
                 </div>
               );
             })
