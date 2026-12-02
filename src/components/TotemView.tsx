@@ -720,6 +720,9 @@ export const TotemView: React.FC<TotemViewProps> = ({
                       </p>
                       <p className="mt-0.5 text-xs text-zinc-400">
                         {acc.motivo}
+                        {acc.registrado_por ? (
+                          <span className="ml-1.5 text-zinc-500">· Validado por {acc.registrado_por}</span>
+                        ) : null}
                       </p>
                     </div>
                     <div className="shrink-0 text-right">

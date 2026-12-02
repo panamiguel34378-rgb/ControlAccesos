@@ -188,6 +188,11 @@ export function saveGymSettings(settings: GymSettings): GymSettings {
   return normalized;
 }
 
+function sanitizeTraceLabel(value?: string | null): string | null {
+  if (!isSafeLightweightRef(value)) return null;
+  return value.trim().slice(0, 100);
+}
+
 function toLightweightSocio(s: Socio): Socio {
   const safeFoto = isDataUri(s.foto_url)
     ? 'session-memory'
@@ -210,6 +215,9 @@ function toLightweightSocio(s: Socio): Socio {
     ficha_url: safeFicha,
     foto_url: safeFoto,
     acepta_promociones: s.acepta_promociones !== false,
+    creado_por: sanitizeTraceLabel(s.creado_por),
+    actualizado_por: sanitizeTraceLabel(s.actualizado_por),
+    updated_at: isSafeLightweightRef(s.updated_at) ? s.updated_at.trim() : null,
     created_at: s.created_at,
   };
 }
@@ -265,6 +273,7 @@ export function saveCachedPagos(pagos: Pago[]): void {
     monto: Number(p.monto) || 0,
     metodo: p.metodo,
     fecha_pago: p.fecha_pago,
+    registrado_por: sanitizeTraceLabel(p.registrado_por),
   }));
   safeSetStorage(PAGOS_CACHE_KEY, JSON.stringify(compact));
 }
@@ -296,6 +305,7 @@ export function saveCachedAccesos(accesos: Acceso[]): void {
     permitido: Boolean(a.permitido),
     motivo: a.motivo,
     fecha_acceso: a.fecha_acceso,
+    registrado_por: sanitizeTraceLabel(a.registrado_por),
   }));
   safeSetStorage(ACCESOS_CACHE_KEY, JSON.stringify(compact));
 }

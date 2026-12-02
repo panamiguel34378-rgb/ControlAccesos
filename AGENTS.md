@@ -12,6 +12,7 @@
 4. **Control de acceso:** Sin simuladores ni registro de salidas; solo contar ingresos permitidos del día. Detectar re-escaneo en el mismo día con aviso explícito y manejo claro de búsquedas con múltiples coincidencias.
 5. **Campañas:** Enfocar campañas únicamente en reactivación de socios inactivos por WhatsApp (sin perseguir cuotas recién vencidas por mensaje).
 6. **Respaldo legal:** Mantener accesible la Política de Privacidad (Ley N° 25.326 / AAIP, Argentina) y los Términos de Uso (`src/components/LegalModal.tsx`) desde Login y Carnet Digital.
+7. **Roles operativos y trazabilidad:** Resolver el rol desde `perfiles_usuarios` (`admin`, `recepcion`, `accesos`) con fail-safe estricto a `accesos` (solo lectura en padrón y operación de puerta). `recepcion` ve únicamente la caja del turno de hoy y no puede eliminar socios ni editar Configuración global; solo `admin` elimina socios, ve finanzas históricas/por operador y modifica Configuración. Registrar trazabilidad de operador en `socios` (`creado_por`, `actualizado_por`, `updated_at`), `pagos` (`registrado_por`) y `accesos` (`registrado_por`).
 
 ## Comandos de Validación Obligatorios
 Antes de dar por cerrado un cambio o subir a producción:

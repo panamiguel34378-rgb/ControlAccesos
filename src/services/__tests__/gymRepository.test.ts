@@ -692,4 +692,263 @@ describe('gymRepository — reglas de negocio, control de acceso y resiliencia',
       expect(updatedOptOut.acepta_promociones).toBe(false);
     });
   });
+
+  describe('5. Roles Operativos (admin, recepcion, accesos) y Trazabilidad', () => {
+    it('aplica matriz estricta de permisos por rol y vista inicial correcta', async () => {
+      const repo = await import('../gymRepository');
+
+      // admin (Dueño)
+      expect(repo.getDefaultTabForRole('admin')).toBe('recepcion');
+      expect(repo.canAccessTab('admin', 'recepcion')).toBe(true);
+      expect(repo.canAccessTab('admin', 'totem')).toBe(true);
+      expect(repo.canAccessTab('admin', 'campanas')).toBe(true);
+      expect(repo.canCreateOrEditSocio('admin')).toBe(true);
+      expect(repo.canDeleteSocio('admin')).toBe(true);
+      expect(repo.canManageCobros('admin')).toBe(true);
+      expect(repo.canViewTodayCaja('admin')).toBe(true);
+      expect(repo.canViewFullFinances('admin')).toBe(true);
+      expect(repo.canEditConfig('admin')).toBe(true);
+      expect(repo.canManageCampanas('admin')).toBe(true);
+
+      // recepcion (Encargados)
+      expect(repo.getDefaultTabForRole('recepcion')).toBe('recepcion');
+      expect(repo.canAccessTab('recepcion', 'recepcion')).toBe(true);
+      expect(repo.canAccessTab('recepcion', 'totem')).toBe(true);
+      expect(repo.canAccessTab('recepcion', 'campanas')).toBe(true);
+      expect(repo.canCreateOrEditSocio('recepcion')).toBe(true);
+      expect(repo.canDeleteSocio('recepcion')).toBe(false);
+      expect(repo.canManageCobros('recepcion')).toBe(true);
+      expect(repo.canViewTodayCaja('recepcion')).toBe(true);
+      expect(repo.canViewFullFinances('recepcion')).toBe(false);
+      expect(repo.canEditConfig('recepcion')).toBe(false);
+      expect(repo.canManageCampanas('recepcion')).toBe(true);
+
+      // accesos (Control de puerta / turno noche)
+      expect(repo.getDefaultTabForRole('accesos')).toBe('totem');
+      expect(repo.canAccessTab('accesos', 'totem')).toBe(true);
+      expect(repo.canAccessTab('accesos', 'recepcion')).toBe(true);
+      expect(repo.canAccessTab('accesos', 'campanas')).toBe(false);
+      expect(repo.canCreateOrEditSocio('accesos')).toBe(false);
+      expect(repo.canDeleteSocio('accesos')).toBe(false);
+      expect(repo.canManageCobros('accesos')).toBe(false);
+      expect(repo.canViewTodayCaja('accesos')).toBe(false);
+      expect(repo.canViewFullFinances('accesos')).toBe(false);
+      expect(repo.canEditConfig('accesos')).toBe(false);
+      expect(repo.canManageCampanas('accesos')).toBe(false);
+    });
+
+    it('resuelve perfil desde perfiles_usuarios y aplica fail-safe a "accesos" si falta fila o falla', async () => {
+      const repo = await import('../gymRepository');
+
+      // 1. Supabase configured, valid recepcion profile
+      let mockRow: unknown = {
+        id: 'u-sofia',
+        email: 'sofia@nitrix.com',
+        nombre_mostrar: 'Sofía',
+        rol: 'recepcion',
+      };
+      let mockError: { message: string } | null = null;
+      let shouldReject = false;
+
+      supabaseMockState.isSupabaseConfigured = true;
+      supabaseMockState.supabase = {
+        from: (table: string) => {
+          expect(table).toBe('perfiles_usuarios');
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => {
+                  if (shouldReject) throw new Error('Network down');
+                  return { data: mockRow, error: mockError };
+                },
+              }),
+            }),
+          };
+        },
+      };
+
+      const sofia = await repo.resolveAuthenticatedProfile({
+        id: 'u-sofia',
+        email: 'sofia@nitrix.com',
+      });
+      expect(sofia).toEqual({
+        id: 'u-sofia',
+        email: 'sofia@nitrix.com',
+        nombre_mostrar: 'Sofía',
+        rol: 'recepcion',
+      });
+
+      // 2. Missing row -> fail-safe 'accesos' + email
+      mockRow = null;
+      const missing = await repo.resolveAuthenticatedProfile({
+        id: 'u-nuevo',
+        email: 'nuevo@nitrix.com',
+      });
+      expect(missing).toEqual({
+        id: 'u-nuevo',
+        email: 'nuevo@nitrix.com',
+        nombre_mostrar: 'nuevo@nitrix.com',
+        rol: 'accesos',
+      });
+
+      // 3. Unknown / tampered role string -> fail-safe 'accesos'
+      mockRow = {
+        id: 'u-tamper',
+        email: 'puerta@nitrix.com',
+        nombre_mostrar: 'Turno Noche',
+        rol: 'superadmin',
+      };
+      const unknownRole = await repo.resolveAuthenticatedProfile({
+        id: 'u-tamper',
+        email: 'puerta@nitrix.com',
+      });
+      expect(unknownRole.rol).toBe('accesos');
+      expect(unknownRole.nombre_mostrar).toBe('Turno Noche');
+
+      // 4. Query error or rejection -> fail-safe 'accesos'
+      mockError = { message: 'RLS error' };
+      const errored = await repo.resolveAuthenticatedProfile({
+        id: 'u-err',
+        email: 'err@nitrix.com',
+      });
+      expect(errored.rol).toBe('accesos');
+      expect(errored.nombre_mostrar).toBe('err@nitrix.com');
+
+      shouldReject = true;
+      mockError = null;
+      const rejected = await repo.resolveAuthenticatedProfile({
+        id: 'u-rej',
+        email: 'rej@nitrix.com',
+      });
+      expect(rejected.rol).toBe('accesos');
+    });
+
+    it('omite consulta de pagos cuando el rol es "accesos" y devuelve pagos vacío', async () => {
+      const queriedTables: string[] = [];
+      supabaseMockState.isSupabaseConfigured = true;
+      supabaseMockState.supabase = {
+        from: (table: string) => {
+          queriedTables.push(table);
+          const chain = {
+            select: () => chain,
+            gte: () => chain,
+            order: async () => ({ data: [], error: null }),
+          };
+          return chain;
+        },
+      };
+
+      const repo = await import('../gymRepository');
+      const result = await repo.fetchGymDashboardData('accesos');
+
+      expect(queriedTables).toContain('socios');
+      expect(queriedTables).toContain('accesos');
+      expect(queriedTables).not.toContain('pagos');
+      expect(result.pagos).toEqual([]);
+    });
+
+    it('registra trazabilidad de operador en altas, ediciones, renovaciones y accesos, y bloquea acciones sin permiso', async () => {
+      const repo = await import('../gymRepository');
+      const today = getTodayISO();
+
+      // Blocked for accesos
+      await expect(
+        repo.createSocioWithPayment({
+          nombre: 'No Permitido',
+          telefono: '5491112345678',
+          monto: 31000,
+          metodo: 'Efectivo',
+          rol: 'accesos',
+        })
+      ).rejects.toThrow('permiso');
+
+      // Created by Sofía
+      const { socio, pago } = await repo.createSocioWithPayment({
+        nombre: 'Camila Paz',
+        telefono: '5491188776655',
+        monto: 31000,
+        metodo: 'Efectivo',
+        fechaVencimiento: addDaysISO(today, 20),
+        registrarPagoHoy: true,
+        operador: 'Sofía',
+        rol: 'recepcion',
+      });
+
+      expect(socio.creado_por).toBe('Sofía');
+      expect(pago?.registrado_por).toBe('Sofía');
+
+      // Delete blocked for recepcion
+      await expect(repo.deleteSocio(socio, 'recepcion')).rejects.toThrow('admin');
+
+      // Updated by Carlos
+      const updated = await repo.updateSocio({
+        socio,
+        nombre: 'Camila Paz',
+        telefono: '5491188776655',
+        fechaVencimiento: addDaysISO(today, 25),
+        aceptaPromociones: true,
+        operador: 'Carlos',
+        rol: 'admin',
+      });
+
+      expect(updated.creado_por).toBe('Sofía');
+      expect(updated.actualizado_por).toBe('Carlos');
+      expect(updated.updated_at).toBeTruthy();
+
+      // Renewed by Carlos
+      const renewed = await repo.renewSocioMembership({
+        socio: updated,
+        monto: 32000,
+        metodo: 'Transferencia',
+        fechaVencimiento: addDaysISO(today, 55),
+        operador: 'Carlos',
+        rol: 'admin',
+      });
+
+      expect(renewed.pago.registrado_por).toBe('Carlos');
+
+      // Access scan logged by Puerta Noche
+      const scan = await repo.evaluateTotemScan(
+        renewed.socio.qr_token,
+        [renewed.socio],
+        [],
+        'Puerta Noche'
+      );
+      expect(scan.kind).toBe('granted');
+      expect(scan.acceso?.registrado_por).toBe('Puerta Noche');
+
+      // Operator revenue aggregation
+      const summary = repo.summarizeCobrosByOperador([
+        {
+          id: 'p1',
+          socio_id: socio.id,
+          monto: 31000,
+          metodo: 'Efectivo',
+          fecha_pago: new Date().toISOString(),
+          registrado_por: 'Carlos',
+        },
+        {
+          id: 'p2',
+          socio_id: socio.id,
+          monto: 62000,
+          metodo: 'Transferencia',
+          fecha_pago: new Date().toISOString(),
+          registrado_por: 'Carlos',
+        },
+        {
+          id: 'p3',
+          socio_id: socio.id,
+          monto: 31000,
+          metodo: 'Efectivo',
+          fecha_pago: new Date().toISOString(),
+          registrado_por: 'Sofía',
+        },
+      ]);
+
+      expect(summary).toEqual([
+        { operador: 'Carlos', total: 93000, count: 2 },
+        { operador: 'Sofía', total: 31000, count: 1 },
+      ]);
+    });
+  });
 });

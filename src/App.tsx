@@ -17,13 +17,20 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReceptionView } from './components/ReceptionView';
 import { TotemView } from './components/TotemView';
 import {
+  canAccessTab,
+  canCreateOrEditSocio,
+  canEditConfig,
+  canManageCampanas,
   commitRescanDecision,
   createSocioWithPayment,
   deleteSocio,
   evaluateTotemScan,
   fetchGymDashboardData,
   getActiveSession,
+  getDefaultTabForRole,
+  getRoleLabel,
   renewSocioMembership,
+  resolveAuthenticatedProfile,
   signOutAdmin,
   updateSocio,
   updateSocioPromociones,
@@ -85,6 +92,9 @@ export default function App() {
       .then((s) => {
         if (mounted) {
           setSession(s);
+          if (s) {
+            setActiveTab(getDefaultTabForRole(s.rol));
+          }
           setAuthChecked(true);
         }
       })
@@ -96,10 +106,19 @@ export default function App() {
       const { data: listener } = supabase.auth.onAuthStateChange((_event, sbSession) => {
         if (!mounted) return;
         if (sbSession?.user) {
-          setSession({
-            userId: sbSession.user.id,
-            email: sbSession.user.email || 'admin@nitrix.com',
-            mode: 'supabase',
+          void resolveAuthenticatedProfile(sbSession.user).then((profile) => {
+            if (!mounted) return;
+            const nextSession: AdminSession = {
+              userId: profile.id,
+              email: profile.email,
+              nombreMostrar: profile.nombre_mostrar,
+              rol: profile.rol,
+              mode: 'supabase',
+            };
+            setSession(nextSession);
+            setActiveTab((prev) =>
+              canAccessTab(nextSession.rol, prev) ? prev : getDefaultTabForRole(nextSession.rol)
+            );
           });
         } else {
           setSession(null);
@@ -117,10 +136,11 @@ export default function App() {
   }, [publicToken]);
 
   const loadData = useCallback(async () => {
+    if (!session) return;
     setDataLoading(true);
     setDataError(null);
     try {
-      const res = await fetchGymDashboardData();
+      const res = await fetchGymDashboardData(session.rol);
       setSocios(res.socios);
       setPagos(res.pagos);
       setAccesos(res.accesos);
@@ -132,7 +152,7 @@ export default function App() {
     } finally {
       setDataLoading(false);
     }
-  }, []);
+  }, [session]);
 
   useEffect(() => {
     if (!publicToken && session) {
@@ -140,10 +160,19 @@ export default function App() {
     }
   }, [publicToken, session, loadData]);
 
+  useEffect(() => {
+    if (session && !canAccessTab(session.rol, activeTab)) {
+      setActiveTab(getDefaultTabForRole(session.rol));
+    }
+  }, [session, activeTab]);
+
   const handleSaveSettings = (next: GymSettings) => {
+    if (!session || !canEditConfig(session.rol)) return;
     const saved = saveGymSettings(next);
     setGymSettings(saved);
   };
+
+  const operatorDisplayName = session?.nombreMostrar || session?.email || null;
 
   const handleCreateSocio = async (input: {
     nombre: string;
@@ -158,7 +187,11 @@ export default function App() {
     fotoBlob?: Blob | null;
     fotoDataUrl?: string | null;
   }) => {
-    const { socio, pago } = await createSocioWithPayment(input);
+    const { socio, pago } = await createSocioWithPayment({
+      ...input,
+      operador: operatorDisplayName,
+      rol: session?.rol,
+    });
     setSocios((prev) => [socio, ...prev]);
     if (pago) {
       setPagos((prev) => [pago, ...prev]);
@@ -178,13 +211,17 @@ export default function App() {
     fichaDataUrl?: string | null;
     removeFicha?: boolean;
   }) => {
-    const updated = await updateSocio(input);
+    const updated = await updateSocio({
+      ...input,
+      operador: operatorDisplayName,
+      rol: session?.rol,
+    });
     setSocios((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     return updated;
   };
 
   const handleDeleteSocio = async (socio: Socio) => {
-    await deleteSocio(socio);
+    await deleteSocio(socio, session?.rol);
     setSocios((prev) => prev.filter((s) => s.id !== socio.id));
   };
 
@@ -219,27 +256,38 @@ export default function App() {
     metodo: MetodoPago;
     fechaVencimiento?: string;
   }) => {
-    const { socio, pago } = await renewSocioMembership(input);
+    const { socio, pago } = await renewSocioMembership({
+      ...input,
+      operador: operatorDisplayName,
+      rol: session?.rol,
+    });
     setSocios((prev) => prev.map((s) => (s.id === socio.id ? socio : s)));
     setPagos((prev) => [pago, ...prev]);
   };
 
   const handleEvaluateAccessScan = useCallback(
     async (rawToken: string) => {
-      const result = await evaluateTotemScan(rawToken, socios, accesos);
+      const result = await evaluateTotemScan(rawToken, socios, accesos, operatorDisplayName);
       if (result.acceso) {
         setAccesos((prev) => [result.acceso!, ...prev]);
       }
       return result;
     },
-    [socios, accesos]
+    [socios, accesos, operatorDisplayName]
   );
 
-  const handleCommitRescan = useCallback(async (socio: Socio, allow: boolean) => {
-    const acceso = await commitRescanDecision({ socio, allow });
-    setAccesos((prev) => [acceso, ...prev]);
-    return acceso;
-  }, []);
+  const handleCommitRescan = useCallback(
+    async (socio: Socio, allow: boolean) => {
+      const acceso = await commitRescanDecision({
+        socio,
+        allow,
+        operador: operatorDisplayName,
+      });
+      setAccesos((prev) => [acceso, ...prev]);
+      return acceso;
+    },
+    [operatorDisplayName]
+  );
 
   const handleSignOut = async () => {
     await signOutAdmin();
@@ -267,21 +315,32 @@ export default function App() {
   if (!session) {
     return (
       <>
-        <LoginScreen onSuccess={(s) => setSession(s)} />
+        <LoginScreen
+          onSuccess={(s) => {
+            setSession(s);
+            setActiveTab(getDefaultTabForRole(s.rol));
+          }}
+        />
         <OfflineIndicator />
       </>
     );
   }
 
+  const roleLabel = getRoleLabel(session.rol);
+  const operatorBadgeText = `${session.nombreMostrar} · ${roleLabel}`;
+  const allowCreateOrEdit = canCreateOrEditSocio(session.rol);
+  const allowCampanas = canManageCampanas(session.rol);
+  const allowConfig = canEditConfig(session.rol);
+
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
       {/* Sticky Top Bar (Desktop 3-Zone Contract / Compact Mobile Header) */}
       <header className="sticky top-0 z-30 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur-md">
-        <div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 md:h-16">
+        <div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 md:h-16 md:gap-8">
           {/* Zone 1: Brand Wordmark + Logo */}
           <button
             type="button"
-            onClick={() => setActiveTab('recepcion')}
+            onClick={() => setActiveTab(getDefaultTabForRole(session.rol))}
             className="flex items-center gap-2.5 rounded font-display text-2xl font-bold tracking-wide text-zinc-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
           >
             <NitrixLogo
@@ -299,17 +358,6 @@ export default function App() {
           >
             <button
               type="button"
-              onClick={() => setActiveTab('recepcion')}
-              className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-                activeTab === 'recepcion'
-                  ? 'border-emerald-400 text-white'
-                  : 'border-transparent text-zinc-400 hover:text-zinc-100'
-              }`}
-            >
-              Recepción
-            </button>
-            <button
-              type="button"
               onClick={() => setActiveTab('totem')}
               className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
                 activeTab === 'totem'
@@ -319,47 +367,67 @@ export default function App() {
             >
               Control de Acceso
             </button>
+
             <button
               type="button"
-              onClick={() => setActiveTab('campanas')}
+              onClick={() => setActiveTab('recepcion')}
               className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-                activeTab === 'campanas'
+                activeTab === 'recepcion'
                   ? 'border-emerald-400 text-white'
                   : 'border-transparent text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              Campañas
+              {allowCreateOrEdit ? 'Recepción' : 'Padrón (Solo lectura)'}
             </button>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="py-1 text-zinc-400 transition-colors hover:text-red-300 whitespace-nowrap shrink-0"
-            >
-              Cerrar sesión
-            </button>
+
+            {allowCampanas && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('campanas')}
+                className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                  activeTab === 'campanas'
+                    ? 'border-emerald-400 text-white'
+                    : 'border-transparent text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                Campañas
+              </button>
+            )}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('recepcion');
-                setShowNewModal(true);
-              }}
-              className="hidden md:inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 whitespace-nowrap shrink-0"
+          {/* Zone 3: Operator Identity + Primary Action + Sign Out */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span
+              title={session.email}
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 whitespace-nowrap"
             >
-              <UserPlus className="h-4 w-4" />
-              <span>Nuevo Socio</span>
-            </button>
+              <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
+              <span>{operatorBadgeText}</span>
+            </span>
+
+            {allowCreateOrEdit && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('recepcion');
+                  setShowNewModal(true);
+                }}
+                className="hidden md:inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 whitespace-nowrap shrink-0"
+              >
+                <UserPlus className="h-4 w-4" />
+                <span>Nuevo Socio</span>
+              </button>
+            )}
 
             <button
               type="button"
               onClick={handleSignOut}
+              title="Cerrar sesión"
               aria-label="Cerrar sesión"
-              className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 md:hidden"
+              className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:border-red-500/40 hover:text-red-300"
             >
               <LogOut className="h-4 w-4" />
+              <span className="hidden lg:inline">Salir</span>
             </button>
           </div>
         </div>
@@ -372,27 +440,30 @@ export default function App() {
           <div>
             <h1 className="font-display text-3xl font-bold tracking-tight text-white">
               {activeTab === 'recepcion'
-                ? 'Recepción y Socios'
+                ? allowCreateOrEdit
+                  ? 'Recepción y Socios'
+                  : 'Padrón de Socios (Solo lectura)'
                 : activeTab === 'totem'
                 ? 'Control de Acceso'
                 : 'Campañas de Reactivación'}
             </h1>
             <p className="mt-0.5 text-xs text-zinc-400">
-              {session.mode === 'demo'
-                ? `${session.email} · Modo Local en memoria`
-                : session.email}
+              {operatorBadgeText}
+              {session.mode === 'demo' ? ' · Modo Local en memoria' : ` · ${session.email}`}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowSettingsModal(true)}
-              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3.5 text-xs font-semibold text-zinc-200 transition-colors hover:border-zinc-600 hover:text-white whitespace-nowrap shrink-0"
-            >
-              <Settings className="h-4 w-4 text-emerald-400" />
-              <span>Configuración</span>
-            </button>
+            {allowConfig && (
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(true)}
+                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3.5 text-xs font-semibold text-zinc-200 transition-colors hover:border-zinc-600 hover:text-white whitespace-nowrap shrink-0"
+              >
+                <Settings className="h-4 w-4 text-emerald-400" />
+                <span>Configuración</span>
+              </button>
+            )}
             <PWAInstallButton />
           </div>
         </div>
@@ -417,14 +488,17 @@ export default function App() {
 
         {activeTab === 'recepcion' && (
           <ReceptionView
+            userRole={session.rol}
             socios={socios}
             pagos={pagos}
             accesos={accesos}
             cuotaEstandar={gymSettings.cuotaEstandar}
             gymName={gymSettings.gymName}
             loading={dataLoading}
-            showNewModal={showNewModal}
-            onOpenNewModal={() => setShowNewModal(true)}
+            showNewModal={allowCreateOrEdit && showNewModal}
+            onOpenNewModal={() => {
+              if (allowCreateOrEdit) setShowNewModal(true);
+            }}
             onCloseNewModal={() => setShowNewModal(false)}
             onCreateSocio={handleCreateSocio}
             onUpdateSocio={handleUpdateSocio}
@@ -444,7 +518,7 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'campanas' && (
+        {activeTab === 'campanas' && allowCampanas && (
           <CampaignsView
             socios={socios}
             accesos={accesos}
@@ -459,18 +533,11 @@ export default function App() {
         aria-label="Navegación móvil"
         className="fixed bottom-0 left-0 right-0 z-40 border-t border-zinc-800 bg-zinc-950/95 backdrop-blur-md md:hidden"
       >
-        <div className="grid h-14 grid-cols-3 items-center pb-safe">
-          <button
-            type="button"
-            onClick={() => setActiveTab('recepcion')}
-            className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 ${
-              activeTab === 'recepcion' ? 'text-emerald-400' : 'text-zinc-400'
-            }`}
-          >
-            <Users className="h-5 w-5" />
-            <span className="text-[11px] font-medium tracking-tight">Recepción</span>
-          </button>
-
+        <div
+          className={`grid h-14 items-center pb-safe ${
+            allowCampanas ? 'grid-cols-3' : 'grid-cols-2'
+          }`}
+        >
           <button
             type="button"
             onClick={() => setActiveTab('totem')}
@@ -486,23 +553,40 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setActiveTab('campanas')}
+            onClick={() => setActiveTab('recepcion')}
             className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 ${
-              activeTab === 'campanas' ? 'text-emerald-400' : 'text-zinc-400'
+              activeTab === 'recepcion' ? 'text-emerald-400' : 'text-zinc-400'
             }`}
           >
-            <Megaphone className="h-5 w-5" />
-            <span className="text-[11px] font-medium tracking-tight">Campañas</span>
+            <Users className="h-5 w-5" />
+            <span className="text-[11px] font-medium tracking-tight">
+              {allowCreateOrEdit ? 'Recepción' : 'Padrón'}
+            </span>
           </button>
+
+          {allowCampanas && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('campanas')}
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 ${
+                activeTab === 'campanas' ? 'text-emerald-400' : 'text-zinc-400'
+              }`}
+            >
+              <Megaphone className="h-5 w-5" />
+              <span className="text-[11px] font-medium tracking-tight">Campañas</span>
+            </button>
+          )}
         </div>
       </nav>
 
-      <GymSettingsModal
-        open={showSettingsModal}
-        settings={gymSettings}
-        onClose={() => setShowSettingsModal(false)}
-        onSave={handleSaveSettings}
-      />
+      {allowConfig && (
+        <GymSettingsModal
+          open={showSettingsModal}
+          settings={gymSettings}
+          onClose={() => setShowSettingsModal(false)}
+          onSave={handleSaveSettings}
+        />
+      )}
 
       <OfflineIndicator />
     </div>

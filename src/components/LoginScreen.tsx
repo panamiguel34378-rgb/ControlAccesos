@@ -3,7 +3,7 @@ import { Lock, Mail, ArrowRight, AlertCircle } from 'lucide-react';
 import { isSupabaseConfigured } from '../services/supabaseClient';
 import { signInAdmin } from '../services/gymRepository';
 import { loadGymSettings } from '../services/localCache';
-import { AdminSession } from '../types/gym';
+import { AdminSession, UserRole } from '../types/gym';
 import { LegalModal, LegalTab } from './LegalModal';
 import { NitrixLogo } from './NitrixLogo';
 
@@ -12,8 +12,9 @@ interface LoginScreenProps {
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
-  const [email, setEmail] = useState(isSupabaseConfigured ? '' : 'recepcion@nitrix.com');
+  const [email, setEmail] = useState(isSupabaseConfigured ? '' : 'carlos@nitrix.com');
   const [password, setPassword] = useState('');
+  const [demoRole, setDemoRole] = useState<UserRole>('admin');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
@@ -30,7 +31,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
 
     setLoading(true);
     try {
-      const { session, error: authError } = await signInAdmin(email, password);
+      const { session, error: authError } = await signInAdmin(
+        email,
+        password,
+        isSupabaseConfigured ? undefined : { rol: demoRole }
+      );
       if (authError || !session) {
         setError(authError || 'No se pudo iniciar sesión.');
         return;
@@ -43,11 +48,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
     }
   };
 
-  const handleDemoEnter = async () => {
+  const handleDemoEnter = async (role: UserRole = demoRole) => {
     setError(null);
     setLoading(true);
     try {
-      const { session } = await signInAdmin('recepcion@nitrix.local', '');
+      const demoEmail =
+        role === 'admin'
+          ? 'carlos@nitrix.local'
+          : role === 'recepcion'
+          ? 'sofia@nitrix.local'
+          : 'puerta@nitrix.local';
+      const { session } = await signInAdmin(demoEmail, '', { rol: role });
       if (session) onSuccess(session);
     } finally {
       setLoading(false);
@@ -129,17 +140,39 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
         </form>
 
         {!isSupabaseConfigured && (
-          <div className="mt-6 border-t border-zinc-800 pt-5">
+          <div className="mt-6 border-t border-zinc-800 pt-5 space-y-3">
             <p className="text-xs leading-relaxed text-zinc-400">
-              Supabase no configurado en variables de entorno. Podés operar el panel con el padrón local de 480 socios.
+              Supabase no configurado en variables de entorno. Podés probar el panel local eligiendo un rol:
             </p>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { id: 'admin', label: 'Dueño' },
+                  { id: 'recepcion', label: 'Recepción' },
+                  { id: 'accesos', label: 'Accesos' },
+                ] as const
+              ).map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => setDemoRole(r.id)}
+                  className={`min-h-[38px] rounded-lg border px-2 text-xs font-semibold transition-colors ${
+                    demoRole === r.id
+                      ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                      : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
-              onClick={handleDemoEnter}
+              onClick={() => handleDemoEnter(demoRole)}
               disabled={loading}
-              className="mt-3 flex min-h-[44px] w-full items-center justify-center rounded-lg border border-zinc-700 bg-zinc-950 px-4 py-2.5 text-xs font-semibold text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white"
+              className="flex min-h-[44px] w-full items-center justify-center rounded-lg border border-zinc-700 bg-zinc-950 px-4 py-2.5 text-xs font-semibold text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white"
             >
-              Ingresar en Modo Local (Sin Supabase)
+              Ingresar en Modo Local ({demoRole === 'admin' ? 'Dueño' : demoRole === 'recepcion' ? 'Recepción' : 'Accesos'})
             </button>
           </div>
         )}

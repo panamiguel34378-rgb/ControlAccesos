@@ -1,5 +1,14 @@
 export type MetodoPago = 'Efectivo' | 'Transferencia';
 
+export type UserRole = 'admin' | 'recepcion' | 'accesos';
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  nombre_mostrar: string;
+  rol: UserRole;
+}
+
 export interface Socio {
   id: string;
   nombre: string;
@@ -9,6 +18,9 @@ export interface Socio {
   ficha_url?: string | null;
   foto_url?: string | null;
   acepta_promociones?: boolean;
+  creado_por?: string | null;
+  actualizado_por?: string | null;
+  updated_at?: string | null;
   created_at: string;
 }
 
@@ -18,6 +30,7 @@ export interface Pago {
   monto: number;
   metodo: MetodoPago;
   fecha_pago: string; // ISO string
+  registrado_por?: string | null;
 }
 
 export interface Acceso {
@@ -28,6 +41,7 @@ export interface Acceso {
   permitido: boolean;
   motivo: string;
   fecha_acceso: string; // ISO string
+  registrado_por?: string | null;
 }
 
 export interface CarnetPublico {
@@ -53,6 +67,8 @@ export interface SocioStatusInfo {
 export interface AdminSession {
   userId: string;
   email: string;
+  nombreMostrar: string;
+  rol: UserRole;
   mode: 'supabase' | 'demo';
 }
 

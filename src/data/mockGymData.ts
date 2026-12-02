@@ -94,12 +94,14 @@ export function createMockGymData(): {
     const tokenHex = `${(100000 + i * 7919).toString(16)}f9a${(100 + (i % 900)).toString(16)}`;
     const createdAt = new Date(Date.now() - Math.floor(10 + rand() * 320) * 86400000).toISOString();
 
+    const operatorName = i % 3 === 0 ? 'Carlos' : 'Sofía';
     socios.push({
       id,
       nombre,
       telefono,
       fecha_vencimiento: addDaysISO(today, offsetDays),
       qr_token: `nx-${tokenHex}`,
+      creado_por: operatorName,
       created_at: createdAt,
     });
   }
@@ -121,6 +123,7 @@ export function createMockGymData(): {
       monto: p === 4 ? 28000 : p === 8 ? 35000 : 31000,
       metodo: p % 3 === 0 ? 'Efectivo' : 'Transferencia',
       fecha_pago: payDate.toISOString(),
+      registrado_por: p % 3 === 0 ? 'Carlos' : 'Sofía',
     });
   }
 
@@ -148,6 +151,7 @@ export function createMockGymData(): {
         monto: amountVariant,
         metodo: rand() < 0.36 ? 'Efectivo' : 'Transferencia',
         fecha_pago: ts,
+        registrado_por: k % 3 === 0 ? 'Carlos' : 'Sofía',
       });
     }
   }

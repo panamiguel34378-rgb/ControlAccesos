@@ -32,14 +32,19 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  canCreateOrEditSocio,
+  canDeleteSocio,
+  canManageCobros,
+  canViewFullFinances,
   computeSuggestedRenewalDate,
   getFichaSignedUrl,
   getRenewalActiveDaysWarning,
   isSocioHistorico,
   resolveSocioPhotoUrl,
+  summarizeCobrosByOperador,
 } from '../services/gymRepository';
 import { loadCachedSocioPhoto } from '../services/localCache';
-import { Acceso, MetodoPago, Pago, Socio } from '../types/gym';
+import { Acceso, MetodoPago, Pago, Socio, UserRole } from '../types/gym';
 import {
   addDaysISO,
   buildWhatsAppUrl,
@@ -70,6 +75,7 @@ interface ReceptionViewProps {
   accesos: Acceso[];
   cuotaEstandar: number;
   gymName?: string;
+  userRole?: UserRole;
   loading: boolean;
   showNewModal: boolean;
   onOpenNewModal: () => void;
@@ -124,7 +130,8 @@ const PAGE_SIZE = 40;
 const SocioMiniAvatar: React.FC<{
   socio: Socio;
   onClick?: () => void;
-}> = ({ socio, onClick }) => {
+  readOnly?: boolean;
+}> = ({ socio, onClick, readOnly = false }) => {
   const cached = loadCachedSocioPhoto(socio.id, socio.qr_token);
   const src =
     cached ||
@@ -139,13 +146,35 @@ const SocioMiniAvatar: React.FC<{
     .map((p) => p[0]?.toUpperCase() || '')
     .join('');
 
+  const hasAnyPhoto = Boolean(src || socio.foto_url);
+  const canInteract = !readOnly || hasAnyPhoto;
+
   return (
     <button
       type="button"
-      onClick={onClick}
-      title={socio.foto_url ? 'Ver o cambiar foto del socio' : 'Subir foto del socio'}
-      aria-label={socio.foto_url ? `Ver foto de ${socio.nombre}` : `Subir foto de ${socio.nombre}`}
-      className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-zinc-700 bg-zinc-950 text-xs font-semibold text-zinc-300 transition-colors hover:border-emerald-500/60"
+      onClick={canInteract ? onClick : undefined}
+      disabled={!canInteract}
+      title={
+        readOnly
+          ? hasAnyPhoto
+            ? 'Ver foto del socio'
+            : 'Sin foto cargada'
+          : socio.foto_url
+          ? 'Ver o cambiar foto del socio'
+          : 'Subir foto del socio'
+      }
+      aria-label={
+        readOnly
+          ? hasAnyPhoto
+            ? `Ver foto de ${socio.nombre}`
+            : `Sin foto de ${socio.nombre}`
+          : socio.foto_url
+          ? `Ver foto de ${socio.nombre}`
+          : `Subir foto de ${socio.nombre}`
+      }
+      className={`flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-zinc-700 bg-zinc-950 text-xs font-semibold text-zinc-300 transition-colors ${
+        canInteract ? 'hover:border-emerald-500/60' : 'cursor-default opacity-85'
+      }`}
     >
       {src ? (
         <img
@@ -169,6 +198,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   accesos,
   cuotaEstandar,
   gymName = 'Nitrix',
+  userRole = 'admin',
   loading,
   showNewModal,
   onOpenNewModal,
@@ -180,6 +210,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   onUploadFicha,
   onUploadPhoto,
 }) => {
+  const canEdit = canCreateOrEditSocio(userRole);
+  const canDelete = canDeleteSocio(userRole);
+  const canCobros = canManageCobros(userRole);
+  const isOwner = canViewFullFinances(userRole);
+
   const [searchQuery, setSearchQuery] = useState('');
   const deferredQuery = useDeferredValue(searchQuery);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('todos');
@@ -280,7 +315,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     return map;
   }, [socios]);
 
-  const { summary, pagosHoy, cashMetrics, accessMetrics } = useMemo(() => {
+  const { summary, pagosHoy, pagosMes, cashMetrics, accessMetrics } = useMemo(() => {
     let activos = 0;
     let porVencer = 0;
     let vencidos = 0;
@@ -346,6 +381,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     let efectivoHoy = 0;
     let transferenciaHoy = 0;
     const todayList: Pago[] = [];
+    const monthList: Pago[] = [];
 
     let efectivoMes = 0;
     let transferenciaMes = 0;
@@ -379,6 +415,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       }
 
       if (isSameLocalMonth(p.fecha_pago, now)) {
+        monthList.push(p);
         pagosMesCount++;
         if (p.metodo === 'Efectivo') {
           efectivoMes += amount;
@@ -424,6 +461,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         pagosHoyCount: todayList.length,
       },
       pagosHoy: todayList,
+      pagosMes: monthList,
       cashMetrics: {
         totalMes,
         efectivoMes,
@@ -442,6 +480,9 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       },
     };
   }, [socios, pagos, accesos, today]);
+
+  const operadoresHoy = useMemo(() => summarizeCobrosByOperador(pagosHoy), [pagosHoy]);
+  const operadoresMes = useMemo(() => summarizeCobrosByOperador(pagosMes), [pagosMes]);
 
   const filteredSocios = useMemo(() => {
     const q = normalizeSearchText(deferredQuery);
@@ -592,6 +633,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   };
 
   const openRenewModal = (socio: Socio) => {
+    if (!canCobros) return;
     const suggestion = computeSuggestedRenewalDate(socio.fecha_vencimiento, today);
     setRenewTarget(socio);
     setRenewMonto(String(cuotaEstandar));
@@ -643,6 +685,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   };
 
   const openEditModal = (socio: Socio) => {
+    if (!canEdit) return;
     setEditTarget(socio);
     setEditNombre(socio.nombre);
     setEditTelefono(socio.telefono);
@@ -745,6 +788,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   };
 
   const openDeleteModal = (socio: Socio) => {
+    if (!canDelete) return;
     setDeleteTarget(socio);
     setDeleteError(null);
   };
@@ -795,6 +839,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   };
 
   const triggerFichaUploadFor = (socio: Socio) => {
+    if (!canEdit) return;
     setRowFichaTarget(socio);
     rowFichaInputRef.current?.click();
   };
@@ -859,6 +904,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   };
 
   const triggerFotoUploadFor = (socio: Socio) => {
+    if (!canEdit) return;
     setRowFotoTarget(socio);
     rowFotoInputRef.current?.click();
   };
@@ -897,7 +943,9 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
   const handlePhotoBadgeClick = async (socio: Socio) => {
     if (!socio.foto_url && !loadCachedSocioPhoto(socio.id, socio.qr_token)) {
-      triggerFotoUploadFor(socio);
+      if (canEdit) {
+        triggerFotoUploadFor(socio);
+      }
       return;
     }
     setFotoViewer({
@@ -963,248 +1011,308 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         </div>
       )}
 
-      {/* 1. MONEY & CASH REGISTER METRICS (Grouped together) */}
-      <section aria-label="Métricas de dinero y caja" className="space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Banknote className="h-4 w-4 text-emerald-400" />
-            <h2 className="font-display text-lg font-bold tracking-wide text-zinc-100">
-              Caja y Cobros
-            </h2>
-          </div>
-          <span className="text-xs text-zinc-400 capitalize">{cashMetrics.monthLabel}</span>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {/* Caja de Hoy */}
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-zinc-400">Caja de Hoy</span>
-              <Banknote className="h-4 w-4 text-emerald-400" />
-            </div>
-            <div className="mt-2 flex items-baseline justify-between gap-2">
-              <span className="font-mono text-3xl font-bold text-emerald-400 tabular-nums">
-                {loading ? '—' : formatARS(summary.totalCajaHoy)}
-              </span>
-              <span className="text-xs text-zinc-400 tabular-nums">
-                {summary.pagosHoyCount} {summary.pagosHoyCount === 1 ? 'cobro' : 'cobros'}
-              </span>
-            </div>
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-zinc-300 tabular-nums">
-                <span>Ef: <strong className="font-mono text-zinc-100">{formatARS(summary.efectivoHoy)}</strong></span>
-                <span aria-hidden="true" className="text-zinc-600">·</span>
-                <span>Tr: <strong className="font-mono text-zinc-100">{formatARS(summary.transferenciaHoy)}</strong></span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCajaMovements((prev) => !prev)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:underline"
-              >
-                <span>{showCajaMovements ? 'Ocultar detalle' : 'Ver detalle'}</span>
-                {showCajaMovements ? (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* Ingresos del Mes Actual */}
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-zinc-400 capitalize">
-                Ingresos de {cashMetrics.monthLabel}
-              </span>
-              <TrendingUp className="h-4 w-4 text-emerald-400" />
-            </div>
-            <div className="mt-2 flex items-baseline justify-between gap-2">
-              <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
-                {loading ? '—' : formatARS(cashMetrics.totalMes)}
-              </span>
-              <span className="text-xs text-zinc-400 tabular-nums">
-                {cashMetrics.pagosMesCount} cuotas cobradas
-              </span>
-            </div>
-
-            {(() => {
-              const total = cashMetrics.totalMes || 1;
-              const efPct =
-                cashMetrics.totalMes > 0
-                  ? Math.round((cashMetrics.efectivoMes / total) * 100)
-                  : 0;
-              const trPct = cashMetrics.totalMes > 0 ? 100 - efPct : 0;
-              return (
-                <div className="mt-3 space-y-1.5">
-                  <div className="flex h-2 w-full overflow-hidden rounded-full bg-zinc-800">
-                    <div
-                      style={{ width: `${efPct}%` }}
-                      className="bg-emerald-400 transition-all"
-                      title={`Efectivo ${efPct}%`}
-                    />
-                    <div
-                      style={{ width: `${trPct}%` }}
-                      className="bg-sky-400 transition-all"
-                      title={`Transferencia ${trPct}%`}
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400 tabular-nums">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                      Ef: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.efectivoMes)}</strong> ({efPct}%)
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="h-2 w-2 rounded-full bg-sky-400" />
-                      Tr: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.transferenciaMes)}</strong> ({trPct}%)
-                    </span>
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-
-          {/* Ticket Promedio del Mes */}
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-zinc-400">
-                Ticket Promedio del Mes
-              </span>
-              <CreditCard className="h-4 w-4 text-emerald-400" />
-            </div>
-            <div className="mt-2 flex items-baseline justify-between gap-2">
-              <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
-                {loading ? '—' : formatARS(cashMetrics.ticketPromedioMes)}
-              </span>
-              <span className="text-xs text-zinc-400 tabular-nums">
-                por cuota cobrada
-              </span>
-            </div>
-            <p className="mt-3 text-xs text-zinc-500 tabular-nums">
-              Cuota estándar configurada: <strong className="font-mono text-zinc-300">{formatARS(cuotaEstandar)}</strong>
-            </p>
-          </div>
-        </div>
-
-        {/* 7-day collections comparison chart */}
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* 1. MONEY & CASH REGISTER METRICS (Admin = full finances; Recepción = today's shift cash only; Accesos = hidden) */}
+      {canCobros && (
+        <section aria-label="Métricas de dinero y caja" className="space-y-4">
+          <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <BarChart3 className="h-4 w-4 text-emerald-400" />
-              <h3 className="font-display text-lg font-bold text-zinc-100">
-                Recaudación Últimos 7 Días
-              </h3>
+              <Banknote className="h-4 w-4 text-emerald-400" />
+              <h2 className="font-display text-lg font-bold tracking-wide text-zinc-100">
+                {isOwner ? 'Caja y Cobros' : 'Caja del Turno (Hoy)'}
+              </h2>
             </div>
-            <span className="font-mono text-xs text-zinc-400 tabular-nums">
-              Hoy: {formatARS(summary.totalCajaHoy)}
+            <span className="text-xs text-zinc-400 capitalize">
+              {isOwner ? cashMetrics.monthLabel : 'Solo movimientos del día'}
             </span>
           </div>
 
-          <div
-            className="mt-4 flex h-36 items-end gap-2 sm:gap-3"
-            role="img"
-            aria-label="Gráfico comparativo de cobros en los últimos 7 días"
-          >
-            {cashMetrics.last7Days.map((day, idx) => {
-              const heightPct =
-                day.total > 0
-                  ? Math.max(10, Math.round((day.total / cashMetrics.maxDayTotal) * 100))
-                  : 4;
-              const isToday = idx === cashMetrics.last7Days.length - 1;
-              return (
-                <div
-                  key={day.iso}
-                  className="group flex h-full flex-1 flex-col items-center justify-end gap-1.5"
-                >
-                  <span className="font-mono text-[10px] text-zinc-400 tabular-nums">
-                    {day.total > 0 ? `$${Math.round(day.total / 1000)}k` : '$0'}
-                  </span>
-                  <div className="flex w-full flex-1 items-end">
-                    <div
-                      style={{ height: `${heightPct}%` }}
-                      title={`${day.label}: ${formatARS(day.total)} (${day.count} cobros)`}
-                      className={`w-full rounded-t transition-colors ${
-                        isToday
-                          ? 'bg-emerald-400'
-                          : day.total > 0
-                          ? 'bg-emerald-500/45 group-hover:bg-emerald-500/75'
-                          : 'bg-zinc-800'
-                      }`}
-                    />
-                  </div>
-                  <span
-                    className={`text-[11px] capitalize tabular-nums ${
-                      isToday ? 'font-semibold text-emerald-400' : 'text-zinc-500'
-                    }`}
-                  >
-                    {day.label}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Read-only Immutable Cash Register Ledger */}
-        {showCajaMovements && (
-          <div
-            aria-label="Movimientos de caja de hoy"
-            className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="h-4 w-4 text-emerald-400" />
-                <h3 className="font-display text-xl font-bold text-zinc-100">
-                  Historial de Cobros de Hoy (Solo lectura)
-                </h3>
+          <div className={isOwner ? 'grid grid-cols-1 gap-4 lg:grid-cols-3' : 'grid grid-cols-1 gap-4'}>
+            {/* Caja de Hoy */}
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-400">Caja de Hoy</span>
+                <Banknote className="h-4 w-4 text-emerald-400" />
               </div>
-              <span className="font-mono text-xs text-zinc-400 tabular-nums">
-                {pagosHoy.length} movimientos
-              </span>
+              <div className="mt-2 flex items-baseline justify-between gap-2">
+                <span className="font-mono text-3xl font-bold text-emerald-400 tabular-nums">
+                  {loading ? '—' : formatARS(summary.totalCajaHoy)}
+                </span>
+                <span className="text-xs text-zinc-400 tabular-nums">
+                  {summary.pagosHoyCount} {summary.pagosHoyCount === 1 ? 'cobro' : 'cobros'}
+                </span>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-zinc-300 tabular-nums">
+                  <span>Ef: <strong className="font-mono text-zinc-100">{formatARS(summary.efectivoHoy)}</strong></span>
+                  <span aria-hidden="true" className="text-zinc-600">·</span>
+                  <span>Tr: <strong className="font-mono text-zinc-100">{formatARS(summary.transferenciaHoy)}</strong></span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCajaMovements((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:underline"
+                >
+                  <span>{showCajaMovements ? 'Ocultar detalle' : 'Ver detalle'}</span>
+                  {showCajaMovements ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
             </div>
 
-            <div className="mt-3 flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs text-zinc-400">
-              <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-              <span>
-                Por seguridad contable, los pagos históricos no se editan ni eliminan. Si cargaste un cobro erróneo, registrá un ajuste o nota aparte sin borrar el historial.
-              </span>
-            </div>
+            {isOwner && (
+              <>
+                {/* Ingresos del Mes Actual */}
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-zinc-400 capitalize">
+                      Ingresos de {cashMetrics.monthLabel}
+                    </span>
+                    <TrendingUp className="h-4 w-4 text-emerald-400" />
+                  </div>
+                  <div className="mt-2 flex items-baseline justify-between gap-2">
+                    <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
+                      {loading ? '—' : formatARS(cashMetrics.totalMes)}
+                    </span>
+                    <span className="text-xs text-zinc-400 tabular-nums">
+                      {cashMetrics.pagosMesCount} cuotas cobradas
+                    </span>
+                  </div>
 
-            {pagosHoy.length === 0 ? (
-              <p className="py-6 text-center text-xs text-zinc-500">
-                Aún no se registraron pagos en la jornada de hoy.
-              </p>
-            ) : (
-              <div className="mt-3 divide-y divide-zinc-800/70 text-xs">
-                {pagosHoy.map((p) => {
-                  const timeStr = new Date(p.fecha_pago).toLocaleTimeString('es-AR', {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    hour12: false,
-                  });
+                  {(() => {
+                    const total = cashMetrics.totalMes || 1;
+                    const efPct =
+                      cashMetrics.totalMes > 0
+                        ? Math.round((cashMetrics.efectivoMes / total) * 100)
+                        : 0;
+                    const trPct = cashMetrics.totalMes > 0 ? 100 - efPct : 0;
+                    return (
+                      <div className="mt-3 space-y-1.5">
+                        <div className="flex h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                          <div
+                            style={{ width: `${efPct}%` }}
+                            className="bg-emerald-400 transition-all"
+                            title={`Efectivo ${efPct}%`}
+                          />
+                          <div
+                            style={{ width: `${trPct}%` }}
+                            className="bg-sky-400 transition-all"
+                            title={`Transferencia ${trPct}%`}
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400 tabular-nums">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                            Ef: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.efectivoMes)}</strong> ({efPct}%)
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="h-2 w-2 rounded-full bg-sky-400" />
+                            Tr: <strong className="font-mono text-zinc-200">{formatARS(cashMetrics.transferenciaMes)}</strong> ({trPct}%)
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Ticket Promedio del Mes */}
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-zinc-400">
+                      Ticket Promedio del Mes
+                    </span>
+                    <CreditCard className="h-4 w-4 text-emerald-400" />
+                  </div>
+                  <div className="mt-2 flex items-baseline justify-between gap-2">
+                    <span className="font-mono text-3xl font-bold text-zinc-100 tabular-nums">
+                      {loading ? '—' : formatARS(cashMetrics.ticketPromedioMes)}
+                    </span>
+                    <span className="text-xs text-zinc-400 tabular-nums">
+                      por cuota cobrada
+                    </span>
+                  </div>
+                  <p className="mt-3 text-xs text-zinc-500 tabular-nums">
+                    Cuota estándar configurada: <strong className="font-mono text-zinc-300">{formatARS(cuotaEstandar)}</strong>
+                  </p>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Owner-only Operator Revenue Breakdown */}
+          {isOwner && (operadoresHoy.length > 0 || operadoresMes.length > 0) && (
+            <div
+              aria-label="Resumen de cobros por operador"
+              className="rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-3 text-xs"
+            >
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="font-semibold text-zinc-300">Por operador (Hoy):</span>
+                  {operadoresHoy.length === 0 ? (
+                    <span className="text-zinc-500">Sin cobros hoy</span>
+                  ) : (
+                    operadoresHoy.map((op, idx) => (
+                      <React.Fragment key={`hoy-${op.operador}`}>
+                        {idx > 0 && <span className="text-zinc-700">·</span>}
+                        <span className="text-zinc-300 tabular-nums">
+                          {op.operador}:{' '}
+                          <strong className="font-mono text-emerald-400">{formatARS(op.total)}</strong>
+                          <span className="text-zinc-500"> ({op.count})</span>
+                        </span>
+                      </React.Fragment>
+                    ))
+                  )}
+                </div>
+                {operadoresMes.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-zinc-400">
+                    <span className="font-medium text-zinc-400">Mes:</span>
+                    {operadoresMes.map((op, idx) => (
+                      <React.Fragment key={`mes-${op.operador}`}>
+                        {idx > 0 && <span className="text-zinc-700">·</span>}
+                        <span className="tabular-nums">
+                          {op.operador}:{' '}
+                          <strong className="font-mono text-zinc-200">{formatARS(op.total)}</strong>
+                        </span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 7-day collections comparison chart (Owner only) */}
+          {isOwner && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <BarChart3 className="h-4 w-4 text-emerald-400" />
+                  <h3 className="font-display text-lg font-bold text-zinc-100">
+                    Recaudación Últimos 7 Días
+                  </h3>
+                </div>
+                <span className="font-mono text-xs text-zinc-400 tabular-nums">
+                  Hoy: {formatARS(summary.totalCajaHoy)}
+                </span>
+              </div>
+
+              <div
+                className="mt-4 flex h-36 items-end gap-2 sm:gap-3"
+                role="img"
+                aria-label="Gráfico comparativo de cobros en los últimos 7 días"
+              >
+                {cashMetrics.last7Days.map((day, idx) => {
+                  const heightPct =
+                    day.total > 0
+                      ? Math.max(10, Math.round((day.total / cashMetrics.maxDayTotal) * 100))
+                      : 4;
+                  const isToday = idx === cashMetrics.last7Days.length - 1;
                   return (
-                    <div key={p.id} className="flex items-center justify-between gap-3 py-2.5">
-                      <div className="min-w-0">
-                        <span className="font-semibold text-zinc-100">
-                          {socioNameMap.get(p.socio_id) || 'Socio'}
-                        </span>
-                        <span className="mx-2 text-zinc-600">·</span>
-                        <span className="text-zinc-400">{p.metodo}</span>
+                    <div
+                      key={day.iso}
+                      className="group flex h-full flex-1 flex-col items-center justify-end gap-1.5"
+                    >
+                      <span className="font-mono text-[10px] text-zinc-400 tabular-nums">
+                        {day.total > 0 ? `$${Math.round(day.total / 1000)}k` : '$0'}
+                      </span>
+                      <div className="flex w-full flex-1 items-end">
+                        <div
+                          style={{ height: `${heightPct}%` }}
+                          title={`${day.label}: ${formatARS(day.total)} (${day.count} cobros)`}
+                          className={`w-full rounded-t transition-colors ${
+                            isToday
+                              ? 'bg-emerald-400'
+                              : day.total > 0
+                              ? 'bg-emerald-500/45 group-hover:bg-emerald-500/75'
+                              : 'bg-zinc-800'
+                          }`}
+                        />
                       </div>
-                      <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
-                        <span className="text-zinc-500">{timeStr}</span>
-                        <span className="font-semibold text-emerald-400">
-                          {formatARS(Number(p.monto))}
-                        </span>
-                      </div>
+                      <span
+                        className={`text-[11px] capitalize tabular-nums ${
+                          isToday ? 'font-semibold text-emerald-400' : 'text-zinc-500'
+                        }`}
+                      >
+                        {day.label}
+                      </span>
                     </div>
                   );
                 })}
               </div>
-            )}
-          </div>
-        )}
-      </section>
+            </div>
+          )}
+
+          {/* Read-only Immutable Cash Register Ledger */}
+          {showCajaMovements && (
+            <div
+              aria-label="Movimientos de caja de hoy"
+              className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                  <h3 className="font-display text-xl font-bold text-zinc-100">
+                    Historial de Cobros de Hoy (Solo lectura)
+                  </h3>
+                </div>
+                <span className="font-mono text-xs text-zinc-400 tabular-nums">
+                  {pagosHoy.length} movimientos
+                </span>
+              </div>
+
+              <div className="mt-3 flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs text-zinc-400">
+                <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                <span>
+                  Por seguridad contable, los pagos históricos no se editan ni eliminan. Si cargaste un cobro erróneo, registrá un ajuste o nota aparte sin borrar el historial.
+                </span>
+              </div>
+
+              {pagosHoy.length === 0 ? (
+                <p className="py-6 text-center text-xs text-zinc-500">
+                  Aún no se registraron pagos en la jornada de hoy.
+                </p>
+              ) : (
+                <div className="mt-3 divide-y divide-zinc-800/70 text-xs">
+                  {pagosHoy.map((p) => {
+                    const timeStr = new Date(p.fecha_pago).toLocaleTimeString('es-AR', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: false,
+                    });
+                    return (
+                      <div key={p.id} className="flex items-center justify-between gap-3 py-2.5">
+                        <div className="min-w-0">
+                          <span className="font-semibold text-zinc-100">
+                            {socioNameMap.get(p.socio_id) || 'Socio'}
+                          </span>
+                          <span className="mx-2 text-zinc-600">·</span>
+                          <span className="text-zinc-400">{p.metodo}</span>
+                          {isOwner && p.registrado_por && (
+                            <>
+                              <span className="mx-2 text-zinc-700">·</span>
+                              <span className="text-zinc-400">
+                                Cobrado por: <strong className="font-medium text-zinc-200">{p.registrado_por}</strong>
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
+                          <span className="text-zinc-500">{timeStr}</span>
+                          <span className="font-semibold text-emerald-400">
+                            {formatARS(Number(p.monto))}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* 2. MEMBERS & ACCESS METRICS + HOURLY CHECK-IN COUNTER (Grouped together) */}
       <section aria-label="Métricas de socios y accesos por hora" className="space-y-4">
@@ -1448,22 +1556,29 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               ))}
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenNewModal}
-              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 whitespace-nowrap shrink-0 md:hidden"
-            >
-              <UserPlus className="h-4 w-4" />
-              <span>Nuevo Socio</span>
-            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={onOpenNewModal}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 whitespace-nowrap shrink-0 md:hidden"
+              >
+                <UserPlus className="h-4 w-4" />
+                <span>Nuevo Socio</span>
+              </button>
+            )}
           </div>
         </div>
 
         {/* Results Count */}
-        <div className="mt-4 flex items-center justify-between border-b border-zinc-800 pb-3 text-xs text-zinc-400">
-          <span className="tabular-nums">
-            Mostrando {visibleSocios.length} de {filteredSocios.length} socios
-          </span>
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3 text-xs text-zinc-400">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="tabular-nums">
+              Mostrando {visibleSocios.length} de {filteredSocios.length} socios
+            </span>
+            {!canEdit && (
+              <span className="text-zinc-500">· Consulta en puerta (Solo lectura)</span>
+            )}
+          </div>
           {searchQuery && (
             <button
               type="button"
@@ -1530,6 +1645,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                           <div className="flex items-center gap-3">
                             <SocioMiniAvatar
                               socio={socio}
+                              readOnly={!canEdit}
                               onClick={() => handlePhotoBadgeClick(socio)}
                             />
                             <span className="font-semibold text-zinc-100">
@@ -1564,129 +1680,150 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                           {formatDateAR(socio.fecha_vencimiento)}
                         </td>
                         <td className="py-3 pl-3">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openRenewModal(socio)}
-                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-zinc-800 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 transition-colors hover:bg-emerald-500 hover:text-zinc-950 whitespace-nowrap shrink-0"
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                              <span>Renovar (+30d)</span>
-                            </button>
+                          {canEdit ? (
+                            <div className="flex items-center justify-end gap-1.5">
+                              {canCobros && (
+                                <button
+                                  type="button"
+                                  onClick={() => openRenewModal(socio)}
+                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-zinc-800 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 transition-colors hover:bg-emerald-500 hover:text-zinc-950 whitespace-nowrap shrink-0"
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                  <span>Renovar (+30d)</span>
+                                </button>
+                              )}
 
-                            <a
-                              href={getWhatsAppQrLink(socio)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-emerald-400 transition-colors hover:border-emerald-500/60 hover:bg-emerald-500/10 whitespace-nowrap shrink-0"
-                            >
-                              <MessageCircle className="h-3.5 w-3.5" />
-                              <span>Enviar QR</span>
-                            </a>
-
-                            <div className="inline-flex items-center rounded-lg border border-zinc-700 bg-zinc-950 shrink-0">
                               <a
-                                href={`/carnet/${socio.qr_token}`}
+                                href={getWhatsAppQrLink(socio)}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                title="Abrir Carnet en nueva pestaña"
-                                className="inline-flex min-h-[34px] items-center gap-1.5 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:text-white whitespace-nowrap"
+                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-emerald-400 transition-colors hover:border-emerald-500/60 hover:bg-emerald-500/10 whitespace-nowrap shrink-0"
                               >
-                                <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
-                                <span>Abrir Carnet</span>
+                                <MessageCircle className="h-3.5 w-3.5" />
+                                <span>Enviar QR</span>
                               </a>
-                              <button
-                                type="button"
-                                onClick={() => handleCopyCarnet(socio)}
-                                title="Copiar URL del Carnet"
-                                aria-label={`Copiar URL del carnet de ${socio.nombre}`}
-                                className="inline-flex min-h-[34px] items-center gap-1 border-l border-zinc-800 px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:text-emerald-400 whitespace-nowrap"
-                              >
-                                {isCopied ? (
-                                  <>
-                                    <Check className="h-3.5 w-3.5 text-emerald-400" />
-                                    <span className="text-emerald-400">Copiado</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="h-3.5 w-3.5" />
-                                    <span>Copiar</span>
-                                  </>
-                                )}
-                              </button>
-                            </div>
 
-                            <button
-                              type="button"
-                              disabled={isUploadingFoto}
-                              onClick={() =>
-                                hasPhoto
-                                  ? handlePhotoBadgeClick(socio)
-                                  : triggerFotoUploadFor(socio)
-                              }
-                              title={hasPhoto ? 'Ver / Cambiar foto del socio' : 'Cargar foto del socio'}
-                              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
-                                hasPhoto
-                                  ? 'border-zinc-700 bg-zinc-950 text-emerald-300 hover:border-emerald-500/50'
-                                  : 'border-dashed border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200'
-                              }`}
-                            >
-                              {isUploadingFoto ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Camera className="h-3.5 w-3.5" />
-                              )}
-                              <span>{isUploadingFoto ? 'Subiendo...' : hasPhoto ? 'Foto' : 'Subir Foto'}</span>
-                            </button>
+                              <div className="inline-flex items-center rounded-lg border border-zinc-700 bg-zinc-950 shrink-0">
+                                <a
+                                  href={`/carnet/${socio.qr_token}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title="Abrir Carnet en nueva pestaña"
+                                  className="inline-flex min-h-[34px] items-center gap-1.5 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:text-white whitespace-nowrap"
+                                >
+                                  <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+                                  <span>Abrir Carnet</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyCarnet(socio)}
+                                  title="Copiar URL del Carnet"
+                                  aria-label={`Copiar URL del carnet de ${socio.nombre}`}
+                                  className="inline-flex min-h-[34px] items-center gap-1 border-l border-zinc-800 px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:text-emerald-400 whitespace-nowrap"
+                                >
+                                  {isCopied ? (
+                                    <>
+                                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                      <span className="text-emerald-400">Copiado</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3.5 w-3.5" />
+                                      <span>Copiar</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
 
-                            {socio.ficha_url ? (
                               <button
                                 type="button"
-                                onClick={() => handleViewFicha(socio)}
-                                title="Ver Ficha Médica / Deslinde"
-                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/50 hover:text-emerald-300 whitespace-nowrap shrink-0"
+                                disabled={isUploadingFoto}
+                                onClick={() =>
+                                  hasPhoto
+                                    ? handlePhotoBadgeClick(socio)
+                                    : triggerFotoUploadFor(socio)
+                                }
+                                title={hasPhoto ? 'Ver / Cambiar foto del socio' : 'Cargar foto del socio'}
+                                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                                  hasPhoto
+                                    ? 'border-zinc-700 bg-zinc-950 text-emerald-300 hover:border-emerald-500/50'
+                                    : 'border-dashed border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200'
+                                }`}
                               >
-                                <FileText className="h-3.5 w-3.5 text-emerald-400" />
-                                <span>Ver Ficha</span>
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={isUploadingFicha}
-                                onClick={() => triggerFichaUploadFor(socio)}
-                                title="Subir foto de Ficha Médica / Deslinde"
-                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-zinc-500 hover:text-zinc-200 whitespace-nowrap shrink-0 disabled:opacity-60"
-                              >
-                                {isUploadingFicha ? (
+                                {isUploadingFoto ? (
                                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                 ) : (
-                                  <Upload className="h-3.5 w-3.5" />
+                                  <Camera className="h-3.5 w-3.5" />
                                 )}
-                                <span>{isUploadingFicha ? 'Subiendo...' : 'Subir Ficha'}</span>
+                                <span>{isUploadingFoto ? 'Subiendo...' : hasPhoto ? 'Foto' : 'Subir Foto'}</span>
                               </button>
-                            )}
 
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(socio)}
-                              title={`Editar datos de ${socio.nombre}`}
-                              aria-label={`Editar socio ${socio.nombre}`}
-                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white whitespace-nowrap shrink-0"
-                            >
-                              <Pencil className="h-3.5 w-3.5 text-zinc-400" />
-                              <span>Editar</span>
-                            </button>
+                              {socio.ficha_url ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleViewFicha(socio)}
+                                  title="Ver Ficha Médica / Deslinde"
+                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/50 hover:text-emerald-300 whitespace-nowrap shrink-0"
+                                >
+                                  <FileText className="h-3.5 w-3.5 text-emerald-400" />
+                                  <span>Ver Ficha</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isUploadingFicha}
+                                  onClick={() => triggerFichaUploadFor(socio)}
+                                  title="Subir foto de Ficha Médica / Deslinde"
+                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-zinc-500 hover:text-zinc-200 whitespace-nowrap shrink-0 disabled:opacity-60"
+                                >
+                                  {isUploadingFicha ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Upload className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>{isUploadingFicha ? 'Subiendo...' : 'Subir Ficha'}</span>
+                                </button>
+                              )}
 
-                            <button
-                              type="button"
-                              onClick={() => openDeleteModal(socio)}
-                              title={`Eliminar socio ${socio.nombre}`}
-                              aria-label={`Eliminar socio ${socio.nombre}`}
-                              className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-red-500/50 hover:bg-red-500/10 hover:text-red-400 shrink-0"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(socio)}
+                                title={`Editar datos de ${socio.nombre}`}
+                                aria-label={`Editar socio ${socio.nombre}`}
+                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white whitespace-nowrap shrink-0"
+                              >
+                                <Pencil className="h-3.5 w-3.5 text-zinc-400" />
+                                <span>Editar</span>
+                              </button>
+
+                              {canDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => openDeleteModal(socio)}
+                                  title={`Eliminar socio ${socio.nombre}`}
+                                  aria-label={`Eliminar socio ${socio.nombre}`}
+                                  className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-red-500/50 hover:bg-red-500/10 hover:text-red-400 shrink-0"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-end gap-2">
+                              {hasPhoto ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handlePhotoBadgeClick(socio)}
+                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:border-emerald-500/50 whitespace-nowrap"
+                                >
+                                  <Camera className="h-3.5 w-3.5" />
+                                  <span>Ver foto</span>
+                                </button>
+                              ) : (
+                                <span className="text-xs text-zinc-500">Solo lectura</span>
+                              )}
+                            </div>
+                          )}
                         </td>
                       </tr>
                     );
@@ -1712,6 +1849,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                       <div className="flex min-w-0 items-center gap-3">
                         <SocioMiniAvatar
                           socio={socio}
+                          readOnly={!canEdit}
                           onClick={() => handlePhotoBadgeClick(socio)}
                         />
                         <div className="min-w-0">
@@ -1724,55 +1862,69 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          disabled={isUploadingFoto}
-                          onClick={() =>
-                            hasPhoto
-                              ? handlePhotoBadgeClick(socio)
-                              : triggerFotoUploadFor(socio)
-                          }
-                          aria-label={hasPhoto ? 'Ver foto del socio' : 'Subir foto del socio'}
-                          className={`inline-flex min-h-[40px] items-center gap-1 rounded-lg border px-2.5 text-xs font-medium ${
-                            hasPhoto
-                              ? 'border-zinc-700 bg-zinc-950 text-emerald-300'
-                              : 'border-dashed border-zinc-700 bg-zinc-950 text-zinc-400'
-                          }`}
-                        >
-                          {isUploadingFoto ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Camera className="h-3.5 w-3.5" />
-                          )}
-                          <span>Foto</span>
-                        </button>
-
-                        {socio.ficha_url ? (
+                      {canEdit ? (
+                        <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            onClick={() => handleViewFicha(socio)}
-                            className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs font-medium text-emerald-300"
+                            disabled={isUploadingFoto}
+                            onClick={() =>
+                              hasPhoto
+                                ? handlePhotoBadgeClick(socio)
+                                : triggerFotoUploadFor(socio)
+                            }
+                            aria-label={hasPhoto ? 'Ver foto del socio' : 'Subir foto del socio'}
+                            className={`inline-flex min-h-[40px] items-center gap-1 rounded-lg border px-2.5 text-xs font-medium ${
+                              hasPhoto
+                                ? 'border-zinc-700 bg-zinc-950 text-emerald-300'
+                                : 'border-dashed border-zinc-700 bg-zinc-950 text-zinc-400'
+                            }`}
                           >
-                            <FileText className="h-3.5 w-3.5" />
-                            <span>Ficha</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={isUploadingFicha}
-                            onClick={() => triggerFichaUploadFor(socio)}
-                            className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-2.5 text-xs font-medium text-zinc-400"
-                          >
-                            {isUploadingFicha ? (
+                            {isUploadingFoto ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             ) : (
-                              <Upload className="h-3.5 w-3.5" />
+                              <Camera className="h-3.5 w-3.5" />
                             )}
-                            <span>Ficha</span>
+                            <span>Foto</span>
                           </button>
-                        )}
-                      </div>
+
+                          {socio.ficha_url ? (
+                            <button
+                              type="button"
+                              onClick={() => handleViewFicha(socio)}
+                              className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs font-medium text-emerald-300"
+                            >
+                              <FileText className="h-3.5 w-3.5" />
+                              <span>Ficha</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isUploadingFicha}
+                              onClick={() => triggerFichaUploadFor(socio)}
+                              className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-2.5 text-xs font-medium text-zinc-400"
+                            >
+                              {isUploadingFicha ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Upload className="h-3.5 w-3.5" />
+                              )}
+                              <span>Ficha</span>
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        hasPhoto && (
+                          <button
+                            type="button"
+                            onClick={() => handlePhotoBadgeClick(socio)}
+                            aria-label={`Ver foto de ${socio.nombre}`}
+                            className="inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs font-medium text-emerald-300"
+                          >
+                            <Camera className="h-3.5 w-3.5" />
+                            <span>Ver foto</span>
+                          </button>
+                        )
+                      )}
                     </div>
 
                     <div className="mt-2">
@@ -1796,73 +1948,81 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                       </span>
                     </div>
 
-                    <div className="mt-3 grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => openRenewModal(socio)}
-                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs font-semibold text-zinc-100 active:bg-emerald-500 active:text-zinc-950"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        <span>Renovar (+30d)</span>
-                      </button>
-                      <a
-                        href={getWhatsAppQrLink(socio)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-xs font-semibold text-emerald-400"
-                      >
-                        <MessageCircle className="h-3.5 w-3.5" />
-                        <span>Enviar QR</span>
-                      </a>
-                    </div>
+                    {canEdit && (
+                      <>
+                        <div className="mt-3 grid grid-cols-2 gap-2">
+                          {canCobros && (
+                            <button
+                              type="button"
+                              onClick={() => openRenewModal(socio)}
+                              className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs font-semibold text-zinc-100 active:bg-emerald-500 active:text-zinc-950"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              <span>Renovar (+30d)</span>
+                            </button>
+                          )}
+                          <a
+                            href={getWhatsAppQrLink(socio)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-xs font-semibold text-emerald-400"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                            <span>Enviar QR</span>
+                          </a>
+                        </div>
 
-                    <div className="mt-2 grid grid-cols-2 gap-2">
-                      <a
-                        href={`/carnet/${socio.qr_token}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
-                        <span>Abrir Carnet</span>
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => handleCopyCarnet(socio)}
-                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200"
-                      >
-                        {isCopied ? (
-                          <>
-                            <Check className="h-3.5 w-3.5 text-emerald-400" />
-                            <span className="text-emerald-400">URL Copiada</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3.5 w-3.5 text-zinc-400" />
-                            <span>Copiar Carnet</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
+                        <div className="mt-2 grid grid-cols-2 gap-2">
+                          <a
+                            href={`/carnet/${socio.qr_token}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+                            <span>Abrir Carnet</span>
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCarnet(socio)}
+                            className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200"
+                          >
+                            {isCopied ? (
+                              <>
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                <span className="text-emerald-400">URL Copiada</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5 text-zinc-400" />
+                                <span>Copiar Carnet</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
 
-                    <div className="mt-2 grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(socio)}
-                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200"
-                      >
-                        <Pencil className="h-3.5 w-3.5 text-zinc-400" />
-                        <span>Editar</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openDeleteModal(socio)}
-                        className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-red-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>Eliminar socio</span>
-                      </button>
-                    </div>
+                        <div className={`mt-2 grid gap-2 ${canDelete ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(socio)}
+                            className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200"
+                          >
+                            <Pencil className="h-3.5 w-3.5 text-zinc-400" />
+                            <span>Editar</span>
+                          </button>
+                          {canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => openDeleteModal(socio)}
+                              className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-red-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Eliminar socio</span>
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </div>
                 );
               })}
@@ -1884,7 +2044,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       </section>
 
       {/* Modal: + Nuevo Socio */}
-      {showNewModal && (
+      {canEdit && showNewModal && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           role="dialog"
@@ -2218,7 +2378,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       )}
 
       {/* Modal: Renovar (+30d) */}
-      {renewTarget && (
+      {canCobros && renewTarget && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           role="dialog"
@@ -2373,7 +2533,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       )}
 
       {/* Modal: Editar Socio */}
-      {editTarget && (
+      {canEdit && editTarget && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           role="dialog"
@@ -2605,21 +2765,52 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 />
               </label>
 
+              {(editTarget.creado_por || editTarget.actualizado_por) && (
+                <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5 text-[11px] text-zinc-400 space-y-1">
+                  {editTarget.creado_por && (
+                    <p>
+                      Cargado por: <strong className="font-medium text-zinc-200">{editTarget.creado_por}</strong>
+                    </p>
+                  )}
+                  {editTarget.actualizado_por && (
+                    <p>
+                      Última edición por:{' '}
+                      <strong className="font-medium text-zinc-200">{editTarget.actualizado_por}</strong>
+                      {editTarget.updated_at && (
+                        <span className="text-zinc-500">
+                          {' '}
+                          ({new Date(editTarget.updated_at).toLocaleString('es-AR', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            year: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hour12: false,
+                          })})
+                        </span>
+                      )}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {editError && (
                 <p role="alert" className="text-xs text-red-400">
                   {editError}
                 </p>
               )}
 
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => openDeleteModal(editTarget)}
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 text-xs font-semibold text-red-300 hover:bg-red-500/20"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>Eliminar socio</span>
-                </button>
+              <div className={`flex flex-wrap items-center gap-3 pt-2 ${canDelete ? 'justify-between' : 'justify-end'}`}>
+                {canDelete && (
+                  <button
+                    type="button"
+                    onClick={() => openDeleteModal(editTarget)}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 text-xs font-semibold text-red-300 hover:bg-red-500/20"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Eliminar socio</span>
+                  </button>
+                )}
 
                 <div className="flex items-center gap-2">
                   <button
@@ -2644,7 +2835,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       )}
 
       {/* Modal: Confirmar Eliminación de Socio */}
-      {deleteTarget && (
+      {canDelete && deleteTarget && (
         <div
           className="fixed inset-0 z-[60] flex items-end justify-center bg-black/80 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           role="dialog"
@@ -2736,15 +2927,17 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={uploadingFichaId === fichaViewer.socio.id}
-                onClick={() => triggerFichaUploadFor(fichaViewer.socio)}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs font-semibold text-zinc-200 hover:border-emerald-500/60 hover:text-white disabled:opacity-60"
-              >
-                <Camera className="h-4 w-4 text-emerald-400" />
-                <span>Reemplazar foto</span>
-              </button>
+              {canEdit && (
+                <button
+                  type="button"
+                  disabled={uploadingFichaId === fichaViewer.socio.id}
+                  onClick={() => triggerFichaUploadFor(fichaViewer.socio)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs font-semibold text-zinc-200 hover:border-emerald-500/60 hover:text-white disabled:opacity-60"
+                >
+                  <Camera className="h-4 w-4 text-emerald-400" />
+                  <span>Reemplazar foto</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setFichaViewer(null)}
@@ -2765,14 +2958,16 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
             ) : fichaViewer.error ? (
               <div className="max-w-md rounded-xl border border-red-500/40 bg-red-500/10 p-5 text-center">
                 <p className="text-sm font-medium text-red-300">{fichaViewer.error}</p>
-                <button
-                  type="button"
-                  onClick={() => triggerFichaUploadFor(fichaViewer.socio)}
-                  className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-zinc-950"
-                >
-                  <Upload className="h-4 w-4" />
-                  <span>Subir nueva foto</span>
-                </button>
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={() => triggerFichaUploadFor(fichaViewer.socio)}
+                    className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-zinc-950"
+                  >
+                    <Upload className="h-4 w-4" />
+                    <span>Subir nueva foto</span>
+                  </button>
+                )}
               </div>
             ) : fichaViewer.url ? (
               <img
@@ -2805,15 +3000,17 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={uploadingFotoId === fotoViewer.socio.id}
-                onClick={() => triggerFotoUploadFor(fotoViewer.socio)}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs font-semibold text-zinc-200 hover:border-emerald-500/60 hover:text-white disabled:opacity-60"
-              >
-                <Camera className="h-4 w-4 text-emerald-400" />
-                <span>Cambiar foto</span>
-              </button>
+              {canEdit && (
+                <button
+                  type="button"
+                  disabled={uploadingFotoId === fotoViewer.socio.id}
+                  onClick={() => triggerFotoUploadFor(fotoViewer.socio)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs font-semibold text-zinc-200 hover:border-emerald-500/60 hover:text-white disabled:opacity-60"
+                >
+                  <Camera className="h-4 w-4 text-emerald-400" />
+                  <span>Cambiar foto</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setFotoViewer(null)}
@@ -2834,14 +3031,16 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
             ) : fotoViewer.error ? (
               <div className="max-w-md rounded-xl border border-red-500/40 bg-red-500/10 p-5 text-center">
                 <p className="text-sm font-medium text-red-300">{fotoViewer.error}</p>
-                <button
-                  type="button"
-                  onClick={() => triggerFotoUploadFor(fotoViewer.socio)}
-                  className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-zinc-950"
-                >
-                  <Camera className="h-4 w-4" />
-                  <span>Cargar foto ahora</span>
-                </button>
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={() => triggerFotoUploadFor(fotoViewer.socio)}
+                    className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-zinc-950"
+                  >
+                    <Camera className="h-4 w-4" />
+                    <span>Cargar foto ahora</span>
+                  </button>
+                )}
               </div>
             ) : fotoViewer.url ? (
               <img

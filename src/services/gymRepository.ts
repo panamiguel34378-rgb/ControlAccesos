@@ -2,10 +2,13 @@ import { createMockGymData } from '../data/mockGymData';
 import {
   Acceso,
   AdminSession,
+  AdminTab,
   CarnetPublico,
   MetodoPago,
   Pago,
   Socio,
+  UserProfile,
+  UserRole,
 } from '../types/gym';
 import {
   addDaysISO,
@@ -59,6 +62,96 @@ const deleteInFlightIds = new Set<string>();
 function isMissingPromosColumnError(message?: string | null): boolean {
   if (!message) return false;
   return /acepta_promociones/i.test(message);
+}
+
+function isMissingTraceColumnError(message?: string | null): boolean {
+  if (!message) return false;
+  return /creado_por|actualizado_por|updated_at|registrado_por/i.test(message);
+}
+
+export function normalizeUserRole(raw: unknown): UserRole {
+  if (raw === 'admin' || raw === 'recepcion' || raw === 'accesos') {
+    return raw;
+  }
+  return 'accesos';
+}
+
+export function getRoleLabel(rol: UserRole): string {
+  if (rol === 'admin') return 'Dueño';
+  if (rol === 'recepcion') return 'Recepción';
+  return 'Control de Accesos';
+}
+
+export function getDefaultTabForRole(rol: UserRole): AdminTab {
+  return rol === 'accesos' ? 'totem' : 'recepcion';
+}
+
+export function canAccessTab(rol: UserRole, tab: AdminTab): boolean {
+  if (rol === 'accesos') {
+    return tab === 'totem' || tab === 'recepcion';
+  }
+  return true;
+}
+
+export function canCreateOrEditSocio(rol: UserRole): boolean {
+  return rol === 'admin' || rol === 'recepcion';
+}
+
+export function canDeleteSocio(rol: UserRole): boolean {
+  return rol === 'admin';
+}
+
+export function canManageCobros(rol: UserRole): boolean {
+  return rol === 'admin' || rol === 'recepcion';
+}
+
+export function canViewTodayCaja(rol: UserRole): boolean {
+  return rol === 'admin' || rol === 'recepcion';
+}
+
+export function canViewFullFinances(rol: UserRole): boolean {
+  return rol === 'admin';
+}
+
+export function canEditConfig(rol: UserRole): boolean {
+  return rol === 'admin';
+}
+
+export function canManageCampanas(rol: UserRole): boolean {
+  return rol === 'admin' || rol === 'recepcion';
+}
+
+export function formatOperadorName(
+  operador?: string | null,
+  fallbackEmail?: string | null
+): string | null {
+  const candidate = (operador || fallbackEmail || '').trim();
+  if (!candidate) return null;
+  return candidate.replace(/\s+/g, ' ').slice(0, 80);
+}
+
+export interface OperadorCobroSummary {
+  operador: string;
+  total: number;
+  count: number;
+}
+
+export function summarizeCobrosByOperador(pagos: Pago[]): OperadorCobroSummary[] {
+  const map = new Map<string, { total: number; count: number }>();
+  for (const p of pagos) {
+    const key = formatOperadorName(p.registrado_por) || 'Sin operador';
+    const prev = map.get(key) || { total: 0, count: 0 };
+    prev.total += Number(p.monto) || 0;
+    prev.count += 1;
+    map.set(key, prev);
+  }
+  return Array.from(map.entries())
+    .map(([operador, data]) => ({
+      operador,
+      total: data.total,
+      count: data.count,
+    }))
+    .sort((a, b) => b.total - a.total || a.operador.localeCompare(b.operador));
 }
 
 function withTimeout<T>(
@@ -135,14 +228,68 @@ function parseStorageRef(ref: string, defaultBucket: string): { bucket: string; 
   return { bucket: defaultBucket, path: ref };
 }
 
+export async function resolveAuthenticatedProfile(user: {
+  id: string;
+  email?: string | null;
+}): Promise<UserProfile> {
+  const safeEmail = (user.email || '').trim() || 'operador@nitrix.com';
+  const failSafeProfile: UserProfile = {
+    id: user.id,
+    email: safeEmail,
+    nombre_mostrar: safeEmail,
+    rol: 'accesos',
+  };
+
+  if (!isSupabaseConfigured || !supabase || !user.id) {
+    return failSafeProfile;
+  }
+
+  try {
+    const { data, error } = await withTimeout(
+      supabase
+        .from('perfiles_usuarios')
+        .select('id, email, nombre_mostrar, rol')
+        .eq('id', user.id)
+        .maybeSingle(),
+      DOOR_FAST_TIMEOUT_MS
+    );
+
+    if (error || !data) {
+      return failSafeProfile;
+    }
+
+    const row = data as Partial<UserProfile>;
+    const resolvedEmail =
+      typeof row.email === 'string' && row.email.trim().length > 0
+        ? row.email.trim()
+        : safeEmail;
+    const resolvedName =
+      typeof row.nombre_mostrar === 'string' && row.nombre_mostrar.trim().length > 0
+        ? row.nombre_mostrar.trim()
+        : resolvedEmail;
+
+    return {
+      id: user.id,
+      email: resolvedEmail,
+      nombre_mostrar: resolvedName,
+      rol: normalizeUserRole(row.rol),
+    };
+  } catch {
+    return failSafeProfile;
+  }
+}
+
 export async function getActiveSession(): Promise<AdminSession | null> {
   if (isSupabaseConfigured && supabase) {
     try {
       const { data, error } = await supabase.auth.getSession();
       if (error || !data.session?.user) return null;
+      const profile = await resolveAuthenticatedProfile(data.session.user);
       return {
-        userId: data.session.user.id,
-        email: data.session.user.email || 'admin@nitrix.com',
+        userId: profile.id,
+        email: profile.email,
+        nombreMostrar: profile.nombre_mostrar,
+        rol: profile.rol,
         mode: 'supabase',
       };
     } catch {
@@ -153,7 +300,16 @@ export async function getActiveSession(): Promise<AdminSession | null> {
   try {
     const raw = window.sessionStorage.getItem(DEMO_SESSION_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as AdminSession;
+    const parsed = JSON.parse(raw) as Partial<AdminSession>;
+    const email = parsed.email || 'recepcion@nitrix.local';
+    const rol = normalizeUserRole(parsed.rol);
+    return {
+      userId: parsed.userId || 'demo-admin',
+      email,
+      nombreMostrar: parsed.nombreMostrar || email,
+      rol,
+      mode: 'demo',
+    };
   } catch {
     return null;
   }
@@ -161,7 +317,8 @@ export async function getActiveSession(): Promise<AdminSession | null> {
 
 export async function signInAdmin(
   email: string,
-  password: string
+  password: string,
+  demoOptions?: { rol?: UserRole; nombreMostrar?: string }
 ): Promise<{ session: AdminSession | null; error: string | null }> {
   const cleanEmail = email.trim();
   if (isSupabaseConfigured && supabase) {
@@ -175,19 +332,39 @@ export async function signInAdmin(
         error: error?.message || 'Credenciales inválidas. Verificá tu email y contraseña.',
       };
     }
+    const profile = await resolveAuthenticatedProfile(data.user);
     return {
       session: {
-        userId: data.user.id,
-        email: data.user.email || cleanEmail,
+        userId: profile.id,
+        email: profile.email,
+        nombreMostrar: profile.nombre_mostrar,
+        rol: profile.rol,
         mode: 'supabase',
       },
       error: null,
     };
   }
 
+  const inferredRole: UserRole = demoOptions?.rol
+    ? normalizeUserRole(demoOptions.rol)
+    : cleanEmail.toLowerCase().startsWith('accesos')
+    ? 'accesos'
+    : cleanEmail.toLowerCase().startsWith('recepcion')
+    ? 'recepcion'
+    : 'admin';
+
+  const defaultDemoName =
+    inferredRole === 'admin'
+      ? 'Carlos'
+      : inferredRole === 'recepcion'
+      ? 'Sofía'
+      : 'Control Puerta';
+
   const demoSession: AdminSession = {
-    userId: 'demo-admin',
-    email: cleanEmail || 'recepcion@nitrix.local',
+    userId: `demo-${inferredRole}`,
+    email: cleanEmail || `${inferredRole}@nitrix.local`,
+    nombreMostrar: demoOptions?.nombreMostrar?.trim() || defaultDemoName,
+    rol: inferredRole,
     mode: 'demo',
   };
   try {
@@ -210,12 +387,14 @@ export async function signOutAdmin(): Promise<void> {
   }
 }
 
-export async function fetchGymDashboardData(): Promise<{
+export async function fetchGymDashboardData(rol: UserRole = 'admin'): Promise<{
   socios: Socio[];
   pagos: Pago[];
   accesos: Acceso[];
   fromCache?: boolean;
 }> {
+  const includePagos = canManageCobros(rol);
+
   if (isSupabaseConfigured && supabase) {
     try {
       const now = new Date();
@@ -224,20 +403,25 @@ export async function fetchGymDashboardData(): Promise<{
       const pagosSince = (startOfMonth < days30Ago ? startOfMonth : days30Ago).toISOString();
       const accesosSince = new Date(Date.now() - 14 * 86400000).toISOString();
 
-      const [sociosRes, pagosRes, accesosRes] = await withTimeout(
-        Promise.all([
-          supabase.from('socios').select('*').order('created_at', { ascending: false }),
-          supabase
+      const sociosPromise = supabase
+        .from('socios')
+        .select('*')
+        .order('created_at', { ascending: false });
+      const accesosPromise = supabase
+        .from('accesos')
+        .select('*')
+        .gte('fecha_acceso', accesosSince)
+        .order('fecha_acceso', { ascending: false });
+      const pagosPromise = includePagos
+        ? supabase
             .from('pagos')
             .select('*')
             .gte('fecha_pago', pagosSince)
-            .order('fecha_pago', { ascending: false }),
-          supabase
-            .from('accesos')
-            .select('*')
-            .gte('fecha_acceso', accesosSince)
-            .order('fecha_acceso', { ascending: false }),
-        ]),
+            .order('fecha_pago', { ascending: false })
+        : Promise.resolve({ data: [] as Pago[], error: null });
+
+      const [sociosRes, pagosRes, accesosRes] = await withTimeout(
+        Promise.all([sociosPromise, pagosPromise, accesosPromise]),
         NETWORK_TIMEOUT_MS,
         'La conexión con Supabase tardó demasiado. Verificá tu internet e intentá nuevamente.'
       );
@@ -262,7 +446,7 @@ export async function fetchGymDashboardData(): Promise<{
         };
       });
 
-      const pagos = (pagosRes.data || []) as Pago[];
+      const pagos = includePagos ? ((pagosRes.data || []) as Pago[]) : [];
       const socioMap = new Map(socios.map((s) => [s.id, s.nombre]));
       const accesos = ((accesosRes.data || []) as Acceso[]).map((a) => ({
         ...a,
@@ -270,7 +454,9 @@ export async function fetchGymDashboardData(): Promise<{
       }));
 
       saveCachedSocios(socios);
-      saveCachedPagos(pagos);
+      if (includePagos) {
+        saveCachedPagos(pagos);
+      }
       saveCachedAccesos(accesos);
 
       return {
@@ -281,7 +467,7 @@ export async function fetchGymDashboardData(): Promise<{
     } catch (err) {
       // Fallback gracefully to localStorage backup cache when Supabase fails/times out
       const cachedSocios = loadCachedSocios();
-      const cachedPagos = loadCachedPagos();
+      const cachedPagos = includePagos ? loadCachedPagos() : [];
       const cachedAccesos = loadCachedAccesos();
       if (cachedSocios.length > 0) {
         return {
@@ -298,7 +484,7 @@ export async function fetchGymDashboardData(): Promise<{
   const store = getMemoryStore();
   return {
     socios: [...store.socios],
-    pagos: [...store.pagos],
+    pagos: includePagos ? [...store.pagos] : [],
     accesos: [...store.accesos],
   };
 }
@@ -352,15 +538,22 @@ export async function createSocioWithPayment(input: {
   fechaVencimiento?: string;
   registrarPagoHoy?: boolean;
   aceptaPromociones?: boolean;
+  operador?: string | null;
+  rol?: UserRole;
   fichaBlob?: Blob | null;
   fichaDataUrl?: string | null;
   fotoBlob?: Blob | null;
   fotoDataUrl?: string | null;
 }): Promise<{ socio: Socio; pago: Pago | null }> {
+  if (input.rol && !canCreateOrEditSocio(input.rol)) {
+    throw new Error('Tu rol actual no tiene permiso para dar de alta socios.');
+  }
+
   const cleanNombre = sanitizeNombre(input.nombre);
   const cleanTelefono = sanitizePhone(input.telefono);
   const shouldChargeToday = input.registrarPagoHoy !== false;
   const aceptaPromociones = input.aceptaPromociones !== false;
+  const cleanOperador = formatOperadorName(input.operador);
 
   if (cleanNombre.length < 2) {
     throw new Error('El nombre debe tener al menos 2 caracteres.');
@@ -397,33 +590,36 @@ export async function createSocioWithPayment(input: {
     const nowISO = new Date().toISOString();
 
     if (isSupabaseConfigured && supabase) {
+      const baseInsertPayload: Record<string, unknown> = {
+        nombre: cleanNombre,
+        telefono: cleanTelefono,
+        fecha_vencimiento: fechaVencimiento,
+        qr_token: qrToken,
+        acepta_promociones: aceptaPromociones,
+        ...(cleanOperador ? { creado_por: cleanOperador } : {}),
+      };
+
       let insertRes = await withTimeout(
-        supabase
-          .from('socios')
-          .insert({
-            nombre: cleanNombre,
-            telefono: cleanTelefono,
-            fecha_vencimiento: fechaVencimiento,
-            qr_token: qrToken,
-            acepta_promociones: aceptaPromociones,
-          })
-          .select()
-          .single(),
+        supabase.from('socios').insert(baseInsertPayload).select().single(),
         NETWORK_TIMEOUT_MS
       );
 
-      if (insertRes.error && isMissingPromosColumnError(insertRes.error.message)) {
+      if (
+        insertRes.error &&
+        (isMissingPromosColumnError(insertRes.error.message) ||
+          isMissingTraceColumnError(insertRes.error.message))
+      ) {
+        const minimalPayload: Record<string, unknown> = {
+          nombre: cleanNombre,
+          telefono: cleanTelefono,
+          fecha_vencimiento: fechaVencimiento,
+          qr_token: qrToken,
+        };
+        if (!isMissingPromosColumnError(insertRes.error.message)) {
+          minimalPayload.acepta_promociones = aceptaPromociones;
+        }
         insertRes = await withTimeout(
-          supabase
-            .from('socios')
-            .insert({
-              nombre: cleanNombre,
-              telefono: cleanTelefono,
-              fecha_vencimiento: fechaVencimiento,
-              qr_token: qrToken,
-            })
-            .select()
-            .single(),
+          supabase.from('socios').insert(minimalPayload).select().single(),
           NETWORK_TIMEOUT_MS
         );
       }
@@ -438,6 +634,7 @@ export async function createSocioWithPayment(input: {
           typeof (insertRes.data as Socio).acepta_promociones === 'boolean'
             ? (insertRes.data as Socio).acepta_promociones
             : aceptaPromociones,
+        creado_por: (insertRes.data as Socio).creado_por ?? cleanOperador,
       };
 
       // Upload member identity photo without blocking registration if Storage/DB column fails
@@ -458,7 +655,10 @@ export async function createSocioWithPayment(input: {
               NETWORK_TIMEOUT_MS
             );
             if (updatedPhotoSocio) {
-              createdSocio = updatedPhotoSocio as Socio;
+              createdSocio = {
+                ...(updatedPhotoSocio as Socio),
+                creado_por: (updatedPhotoSocio as Socio).creado_por ?? createdSocio.creado_por,
+              };
             } else {
               createdSocio = { ...createdSocio, foto_url: storageRef };
             }
@@ -501,6 +701,7 @@ export async function createSocioWithPayment(input: {
               createdSocio = {
                 ...(updatedData as Socio),
                 foto_url: (updatedData as Socio).foto_url || createdSocio.foto_url || null,
+                creado_por: (updatedData as Socio).creado_por ?? createdSocio.creado_por,
               };
             }
           }
@@ -511,21 +712,28 @@ export async function createSocioWithPayment(input: {
 
       let createdPago: Pago | null = null;
       if (shouldChargeToday) {
-        const { data: pagoData, error: pagoError } = await withTimeout(
-          supabase
-            .from('pagos')
-            .insert({
-              socio_id: createdSocio.id,
-              monto: cleanMonto,
-              metodo: input.metodo,
-              fecha_pago: nowISO,
-            })
-            .select()
-            .single(),
+        const pagoPayload: Record<string, unknown> = {
+          socio_id: createdSocio.id,
+          monto: cleanMonto,
+          metodo: input.metodo,
+          fecha_pago: nowISO,
+          ...(cleanOperador ? { registrado_por: cleanOperador } : {}),
+        };
+
+        let pagoRes = await withTimeout(
+          supabase.from('pagos').insert(pagoPayload).select().single(),
           NETWORK_TIMEOUT_MS
         );
 
-        if (pagoError || !pagoData) {
+        if (pagoRes.error && isMissingTraceColumnError(pagoRes.error.message)) {
+          const { registrado_por: _ignored, ...fallbackPagoPayload } = pagoPayload;
+          pagoRes = await withTimeout(
+            supabase.from('pagos').insert(fallbackPagoPayload).select().single(),
+            NETWORK_TIMEOUT_MS
+          );
+        }
+
+        if (pagoRes.error || !pagoRes.data) {
           // Best-effort rollback so retrying doesn't create a duplicate member
           let rolledBack = false;
           try {
@@ -541,13 +749,18 @@ export async function createSocioWithPayment(input: {
             upsertCachedSocio(createdSocio);
             throw new Error(
               `El socio se creó, pero falló el registro del pago (${
-                pagoError?.message || 'error de red'
+                pagoRes.error?.message || 'error de red'
               }). Actualizá la lista y renová su cuota si corresponde.`
             );
           }
-          throw new Error(pagoError?.message || 'No se pudo registrar el pago. Intentá nuevamente.');
+          throw new Error(
+            pagoRes.error?.message || 'No se pudo registrar el pago. Intentá nuevamente.'
+          );
         }
-        createdPago = pagoData as Pago;
+        createdPago = {
+          ...(pagoRes.data as Pago),
+          registrado_por: (pagoRes.data as Pago).registrado_por ?? cleanOperador,
+        };
         upsertCachedPago(createdPago);
       }
 
@@ -583,6 +796,7 @@ export async function createSocioWithPayment(input: {
       ficha_url: fichaUrl,
       foto_url: fotoUrl,
       acepta_promociones: aceptaPromociones,
+      creado_por: cleanOperador,
       created_at: nowISO,
     };
 
@@ -594,6 +808,7 @@ export async function createSocioWithPayment(input: {
         monto: cleanMonto,
         metodo: input.metodo,
         fecha_pago: nowISO,
+        registrado_por: cleanOperador,
       };
       store.pagos = [pago, ...store.pagos];
       saveCachedPagos(store.pagos);
@@ -843,6 +1058,8 @@ export async function updateSocio(input: {
   telefono: string;
   fechaVencimiento: string;
   aceptaPromociones: boolean;
+  operador?: string | null;
+  rol?: UserRole;
   fotoBlob?: Blob | null;
   fotoDataUrl?: string | null;
   removeFoto?: boolean;
@@ -850,10 +1067,16 @@ export async function updateSocio(input: {
   fichaDataUrl?: string | null;
   removeFicha?: boolean;
 }): Promise<Socio> {
+  if (input.rol && !canCreateOrEditSocio(input.rol)) {
+    throw new Error('Tu rol actual no tiene permiso para editar socios.');
+  }
+
   const cleanNombre = sanitizeNombre(input.nombre);
   const cleanTelefono = sanitizePhone(input.telefono);
   const cleanVenc = input.fechaVencimiento.trim();
   const aceptaPromociones = input.aceptaPromociones !== false;
+  const cleanOperador = formatOperadorName(input.operador);
+  const nowISO = new Date().toISOString();
 
   if (cleanNombre.length < 2) {
     throw new Error('El nombre debe tener al menos 2 caracteres.');
@@ -915,31 +1138,46 @@ export async function updateSocio(input: {
     }
 
     if (isSupabaseConfigured && supabase) {
-      const patchWithPromo: Record<string, unknown> = {
+      const patchWithAll: Record<string, unknown> = {
         nombre: cleanNombre,
         telefono: cleanTelefono,
         fecha_vencimiento: cleanVenc,
         foto_url: nextFotoUrl,
         ficha_url: nextFichaUrl,
         acepta_promociones: aceptaPromociones,
+        updated_at: nowISO,
+        ...(cleanOperador ? { actualizado_por: cleanOperador } : {}),
       };
 
       let res = await withTimeout(
         supabase
           .from('socios')
-          .update(patchWithPromo)
+          .update(patchWithAll)
           .eq('id', input.socio.id)
           .select()
           .single(),
         NETWORK_TIMEOUT_MS
       );
 
-      if (res.error && isMissingPromosColumnError(res.error.message)) {
-        const { acepta_promociones: _ignored, ...patchWithoutPromo } = patchWithPromo;
+      if (
+        res.error &&
+        (isMissingPromosColumnError(res.error.message) ||
+          isMissingTraceColumnError(res.error.message))
+      ) {
+        const fallbackPatch: Record<string, unknown> = {
+          nombre: cleanNombre,
+          telefono: cleanTelefono,
+          fecha_vencimiento: cleanVenc,
+          foto_url: nextFotoUrl,
+          ficha_url: nextFichaUrl,
+        };
+        if (!isMissingPromosColumnError(res.error.message)) {
+          fallbackPatch.acepta_promociones = aceptaPromociones;
+        }
         res = await withTimeout(
           supabase
             .from('socios')
-            .update(patchWithoutPromo)
+            .update(fallbackPatch)
             .eq('id', input.socio.id)
             .select()
             .single(),
@@ -951,11 +1189,15 @@ export async function updateSocio(input: {
         throw new Error(res.error?.message || 'No se pudieron guardar los cambios del socio.');
       }
 
+      const row = res.data as Socio;
       const updated: Socio = {
-        ...(res.data as Socio),
-        foto_url: (res.data as Socio).foto_url ?? nextFotoUrl,
-        ficha_url: (res.data as Socio).ficha_url ?? nextFichaUrl,
+        ...row,
+        foto_url: row.foto_url ?? nextFotoUrl,
+        ficha_url: row.ficha_url ?? nextFichaUrl,
         acepta_promociones: aceptaPromociones,
+        creado_por: row.creado_por ?? input.socio.creado_por ?? null,
+        actualizado_por: row.actualizado_por ?? cleanOperador ?? input.socio.actualizado_por ?? null,
+        updated_at: row.updated_at ?? nowISO,
       };
       upsertCachedSocio(updated);
       return updated;
@@ -970,6 +1212,8 @@ export async function updateSocio(input: {
       foto_url: nextFotoUrl,
       ficha_url: nextFichaUrl,
       acepta_promociones: aceptaPromociones,
+      actualizado_por: cleanOperador ?? input.socio.actualizado_por ?? null,
+      updated_at: nowISO,
     };
     store.socios = store.socios.map((s) => (s.id === updatedSocio.id ? updatedSocio : s));
     saveCachedSocios(store.socios);
@@ -1033,7 +1277,11 @@ export async function updateSocioPromociones(
   return updatedSocio;
 }
 
-export async function deleteSocio(socio: Socio): Promise<void> {
+export async function deleteSocio(socio: Socio, rol?: UserRole): Promise<void> {
+  if (rol && !canDeleteSocio(rol)) {
+    throw new Error('Solo el dueño (admin) puede eliminar socios.');
+  }
+
   if (deleteInFlightIds.has(socio.id)) {
     throw new Error('Ya se está eliminando este socio.');
   }
@@ -1074,7 +1322,12 @@ export async function renewSocioMembership(input: {
   monto: number;
   metodo: MetodoPago;
   fechaVencimiento?: string;
+  operador?: string | null;
+  rol?: UserRole;
 }): Promise<{ socio: Socio; pago: Pago }> {
+  if (input.rol && !canManageCobros(input.rol)) {
+    throw new Error('Tu rol actual no tiene permiso para cobrar renovaciones.');
+  }
   if (!Number.isFinite(input.monto) || input.monto < 0 || input.monto > 10_000_000) {
     throw new Error('El monto de renovación debe ser mayor o igual a 0.');
   }
@@ -1090,6 +1343,7 @@ export async function renewSocioMembership(input: {
   }
   const newFechaVencimiento = requestedVenc || suggested.suggestedDate;
   const cleanMonto = Math.round(input.monto * 100) / 100;
+  const cleanOperador = formatOperadorName(input.operador);
 
   if (renewInFlightIds.has(input.socio.id)) {
     throw new Error('Ya hay una renovación en curso para este socio.');
@@ -1114,21 +1368,28 @@ export async function renewSocioMembership(input: {
         throw new Error(socioError?.message || 'Error al renovar cuota');
       }
 
-      const { data: pagoData, error: pagoError } = await withTimeout(
-        supabase
-          .from('pagos')
-          .insert({
-            socio_id: input.socio.id,
-            monto: cleanMonto,
-            metodo: input.metodo,
-            fecha_pago: nowISO,
-          })
-          .select()
-          .single(),
+      const pagoPayload: Record<string, unknown> = {
+        socio_id: input.socio.id,
+        monto: cleanMonto,
+        metodo: input.metodo,
+        fecha_pago: nowISO,
+        ...(cleanOperador ? { registrado_por: cleanOperador } : {}),
+      };
+
+      let pagoRes = await withTimeout(
+        supabase.from('pagos').insert(pagoPayload).select().single(),
         NETWORK_TIMEOUT_MS
       );
 
-      if (pagoError || !pagoData) {
+      if (pagoRes.error && isMissingTraceColumnError(pagoRes.error.message)) {
+        const { registrado_por: _ignored, ...fallbackPagoPayload } = pagoPayload;
+        pagoRes = await withTimeout(
+          supabase.from('pagos').insert(fallbackPagoPayload).select().single(),
+          NETWORK_TIMEOUT_MS
+        );
+      }
+
+      if (pagoRes.error || !pagoRes.data) {
         // Best-effort revert of expiration date if payment insert failed
         try {
           await supabase
@@ -1139,7 +1400,8 @@ export async function renewSocioMembership(input: {
           // ignore revert failure
         }
         throw new Error(
-          pagoError?.message || 'No se pudo registrar el cobro de la renovación. Intentá nuevamente.'
+          pagoRes.error?.message ||
+            'No se pudo registrar el cobro de la renovación. Intentá nuevamente.'
         );
       }
 
@@ -1147,7 +1409,10 @@ export async function renewSocioMembership(input: {
         ...(socioData as Socio),
         foto_url: (socioData as Socio).foto_url || input.socio.foto_url || null,
       };
-      const savedPago = pagoData as Pago;
+      const savedPago: Pago = {
+        ...(pagoRes.data as Pago),
+        registrado_por: (pagoRes.data as Pago).registrado_por ?? cleanOperador,
+      };
       upsertCachedSocio(updated);
       upsertCachedPago(savedPago);
 
@@ -1171,6 +1436,7 @@ export async function renewSocioMembership(input: {
       monto: cleanMonto,
       metodo: input.metodo,
       fecha_pago: nowISO,
+      registrado_por: cleanOperador,
     };
     store.pagos = [pago, ...store.pagos];
     saveCachedPagos(store.pagos);
@@ -1196,8 +1462,10 @@ export interface TotemCheckOutcome {
 export async function evaluateTotemScan(
   rawToken: string,
   knownSocios: Socio[],
-  knownAccesos: Acceso[]
+  knownAccesos: Acceso[],
+  operador?: string | null
 ): Promise<TotemCheckOutcome> {
+  const cleanOperador = formatOperadorName(operador);
   const cleanToken = sanitizeQrToken(rawToken);
   if (!cleanToken) {
     return {
@@ -1250,6 +1518,7 @@ export async function evaluateTotemScan(
       permitido: false,
       motivo,
       fecha_acceso: nowISO,
+      registrado_por: cleanOperador,
     });
     return {
       kind: 'denied',
@@ -1298,6 +1567,7 @@ export async function evaluateTotemScan(
       permitido: false,
       motivo,
       fecha_acceso: nowISO,
+      registrado_por: cleanOperador,
     });
     return {
       kind: 'denied',
@@ -1377,6 +1647,7 @@ export async function evaluateTotemScan(
     permitido: true,
     motivo,
     fecha_acceso: nowISO,
+    registrado_por: cleanOperador,
   });
 
   return {
@@ -1393,6 +1664,7 @@ export async function evaluateTotemScan(
 export async function commitRescanDecision(input: {
   socio: Socio;
   allow: boolean;
+  operador?: string | null;
 }): Promise<Acceso> {
   const nowISO = new Date().toISOString();
   return persistAcceso({
@@ -1404,31 +1676,41 @@ export async function commitRescanDecision(input: {
       ? 'Reingreso autorizado hoy por recepción'
       : 'Bloqueado: carnet ya utilizado hoy',
     fecha_acceso: nowISO,
+    registrado_por: formatOperadorName(input.operador),
   });
 }
 
 async function persistAcceso(payload: Omit<Acceso, 'id'>): Promise<Acceso> {
+  const cleanOperador = formatOperadorName(payload.registrado_por);
   if (isSupabaseConfigured && supabase) {
     try {
-      const { data, error } = await withTimeout(
-        supabase
-          .from('accesos')
-          .insert({
-            socio_id: payload.socio_id,
-            qr_token: payload.qr_token,
-            permitido: payload.permitido,
-            motivo: payload.motivo,
-            fecha_acceso: payload.fecha_acceso,
-          })
-          .select()
-          .single(),
+      const insertPayload: Record<string, unknown> = {
+        socio_id: payload.socio_id,
+        qr_token: payload.qr_token,
+        permitido: payload.permitido,
+        motivo: payload.motivo,
+        fecha_acceso: payload.fecha_acceso,
+        ...(cleanOperador ? { registrado_por: cleanOperador } : {}),
+      };
+
+      let res = await withTimeout(
+        supabase.from('accesos').insert(insertPayload).select().single(),
         DOOR_FAST_TIMEOUT_MS
       );
 
-      if (!error && data) {
+      if (res.error && isMissingTraceColumnError(res.error.message)) {
+        const { registrado_por: _ignored, ...fallbackPayload } = insertPayload;
+        res = await withTimeout(
+          supabase.from('accesos').insert(fallbackPayload).select().single(),
+          DOOR_FAST_TIMEOUT_MS
+        );
+      }
+
+      if (!res.error && res.data) {
         const saved: Acceso = {
-          ...(data as Acceso),
+          ...(res.data as Acceso),
           socio_nombre: payload.socio_nombre,
+          registrado_por: (res.data as Acceso).registrado_por ?? cleanOperador,
         };
         appendCachedAcceso(saved);
         return saved;
@@ -1442,6 +1724,7 @@ async function persistAcceso(payload: Omit<Acceso, 'id'>): Promise<Acceso> {
   const acceso: Acceso = {
     id: `acc-${generateToken()}`,
     ...payload,
+    registrado_por: cleanOperador,
   };
   store.accesos = [acceso, ...store.accesos];
   appendCachedAcceso(acceso);
