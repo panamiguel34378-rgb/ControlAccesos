@@ -1653,12 +1653,12 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                             </span>
                           </div>
                         </td>
-                        <td className="px-3 py-3 font-mono text-xs text-zinc-300 tabular-nums">
+                        <td className="px-3 py-3 font-mono text-xs text-zinc-300 tabular-nums whitespace-nowrap">
                           {socio.telefono}
                         </td>
-                        <td className="px-3 py-3">
+                        <td className="px-3 py-3 whitespace-nowrap">
                           <span
-                            className={`inline-flex items-center gap-1.5 text-xs font-semibold tabular-nums ${
+                            className={`inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold tabular-nums ${
                               status.kind === 'active'
                                 ? 'text-emerald-400'
                                 : status.kind === 'expiring'
@@ -1676,10 +1676,10 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                             <span>{status.label}</span>
                           </span>
                         </td>
-                        <td className="px-3 py-3 font-mono text-xs text-zinc-400 tabular-nums">
+                        <td className="px-3 py-3 font-mono text-xs text-zinc-400 tabular-nums whitespace-nowrap">
                           {formatDateAR(socio.fecha_vencimiento)}
                         </td>
-                        <td className="py-3 pl-3">
+                        <td className="py-3 pl-3 whitespace-nowrap">
                           {canEdit ? (
                             <div className="flex items-center justify-end gap-1.5">
                               {canCobros && (
@@ -1688,7 +1688,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                   onClick={() => openRenewModal(socio)}
                                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-zinc-800 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 transition-colors hover:bg-emerald-500 hover:text-zinc-950 whitespace-nowrap shrink-0"
                                 >
-                                  <RefreshCw className="h-3.5 w-3.5" />
+                                  <RefreshCw className="h-3.5 w-3.5 shrink-0" />
                                   <span>Renovar (+30d)</span>
                                 </button>
                               )}
@@ -1699,19 +1699,19 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                 rel="noopener noreferrer"
                                 className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-emerald-400 transition-colors hover:border-emerald-500/60 hover:bg-emerald-500/10 whitespace-nowrap shrink-0"
                               >
-                                <MessageCircle className="h-3.5 w-3.5" />
+                                <MessageCircle className="h-3.5 w-3.5 shrink-0" />
                                 <span>Enviar QR</span>
                               </a>
 
-                              <div className="inline-flex items-center rounded-lg border border-zinc-700 bg-zinc-950 shrink-0">
+                              <div className="inline-flex items-center rounded-lg border border-zinc-700 bg-zinc-950 whitespace-nowrap shrink-0">
                                 <a
                                   href={`/carnet/${socio.qr_token}`}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   title="Abrir Carnet en nueva pestaña"
-                                  className="inline-flex min-h-[34px] items-center gap-1.5 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:text-white whitespace-nowrap"
+                                  className="inline-flex min-h-[34px] items-center gap-1.5 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:text-white whitespace-nowrap shrink-0"
                                 >
-                                  <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+                                  <ExternalLink className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
                                   <span>Abrir Carnet</span>
                                 </a>
                                 <button
@@ -1719,16 +1719,16 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                   onClick={() => handleCopyCarnet(socio)}
                                   title="Copiar URL del Carnet"
                                   aria-label={`Copiar URL del carnet de ${socio.nombre}`}
-                                  className="inline-flex min-h-[34px] items-center gap-1 border-l border-zinc-800 px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:text-emerald-400 whitespace-nowrap"
+                                  className="inline-flex min-h-[34px] items-center gap-1 border-l border-zinc-800 px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:text-emerald-400 whitespace-nowrap shrink-0"
                                 >
                                   {isCopied ? (
                                     <>
-                                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                      <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
                                       <span className="text-emerald-400">Copiado</span>
                                     </>
                                   ) : (
                                     <>
-                                      <Copy className="h-3.5 w-3.5" />
+                                      <Copy className="h-3.5 w-3.5 shrink-0" />
                                       <span>Copiar</span>
                                     </>
                                   )}
@@ -1744,16 +1744,16 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                     : triggerFotoUploadFor(socio)
                                 }
                                 title={hasPhoto ? 'Ver / Cambiar foto del socio' : 'Cargar foto del socio'}
-                                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                                className={`inline-flex min-h-[36px] w-28 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
                                   hasPhoto
                                     ? 'border-zinc-700 bg-zinc-950 text-emerald-300 hover:border-emerald-500/50'
                                     : 'border-dashed border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200'
                                 }`}
                               >
                                 {isUploadingFoto ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
                                 ) : (
-                                  <Camera className="h-3.5 w-3.5" />
+                                  <Camera className="h-3.5 w-3.5 shrink-0" />
                                 )}
                                 <span>{isUploadingFoto ? 'Subiendo...' : hasPhoto ? 'Foto' : 'Subir Foto'}</span>
                               </button>
@@ -1763,9 +1763,9 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                   type="button"
                                   onClick={() => handleViewFicha(socio)}
                                   title="Ver Ficha Médica / Deslinde"
-                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/50 hover:text-emerald-300 whitespace-nowrap shrink-0"
+                                  className="inline-flex min-h-[36px] w-28 items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/50 hover:text-emerald-300 whitespace-nowrap shrink-0"
                                 >
-                                  <FileText className="h-3.5 w-3.5 text-emerald-400" />
+                                  <FileText className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
                                   <span>Ver Ficha</span>
                                 </button>
                               ) : (
@@ -1774,12 +1774,12 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                   disabled={isUploadingFicha}
                                   onClick={() => triggerFichaUploadFor(socio)}
                                   title="Subir foto de Ficha Médica / Deslinde"
-                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-zinc-500 hover:text-zinc-200 whitespace-nowrap shrink-0 disabled:opacity-60"
+                                  className="inline-flex min-h-[36px] w-28 items-center justify-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-zinc-500 hover:text-zinc-200 whitespace-nowrap shrink-0 disabled:opacity-60"
                                 >
                                   {isUploadingFicha ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
                                   ) : (
-                                    <Upload className="h-3.5 w-3.5" />
+                                    <Upload className="h-3.5 w-3.5 shrink-0" />
                                   )}
                                   <span>{isUploadingFicha ? 'Subiendo...' : 'Subir Ficha'}</span>
                                 </button>
@@ -1792,7 +1792,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                 aria-label={`Editar socio ${socio.nombre}`}
                                 className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white whitespace-nowrap shrink-0"
                               >
-                                <Pencil className="h-3.5 w-3.5 text-zinc-400" />
+                                <Pencil className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
                                 <span>Editar</span>
                               </button>
 
@@ -1802,7 +1802,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                   onClick={() => openDeleteModal(socio)}
                                   title={`Eliminar socio ${socio.nombre}`}
                                   aria-label={`Eliminar socio ${socio.nombre}`}
-                                  className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-red-500/50 hover:bg-red-500/10 hover:text-red-400 shrink-0"
+                                  className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:border-red-500/50 hover:bg-red-500/10 hover:text-red-400 whitespace-nowrap shrink-0"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
                                 </button>
@@ -1814,13 +1814,13 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => handlePhotoBadgeClick(socio)}
-                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:border-emerald-500/50 whitespace-nowrap"
+                                  className="inline-flex min-h-[36px] w-28 items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:border-emerald-500/50 whitespace-nowrap shrink-0"
                                 >
-                                  <Camera className="h-3.5 w-3.5" />
+                                  <Camera className="h-3.5 w-3.5 shrink-0" />
                                   <span>Ver foto</span>
                                 </button>
                               ) : (
-                                <span className="text-xs text-zinc-500">Solo lectura</span>
+                                <span className="text-xs text-zinc-500 whitespace-nowrap">Solo lectura</span>
                               )}
                             </div>
                           )}
