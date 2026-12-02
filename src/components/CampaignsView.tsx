@@ -19,16 +19,20 @@ import {
 interface CampaignsViewProps {
   socios: Socio[];
   accesos?: Acceso[];
+  gymName?: string;
 }
 
 type InactivityThreshold = 15 | 30;
 
-export const CampaignsView: React.FC<CampaignsViewProps> = ({ socios }) => {
+export const CampaignsView: React.FC<CampaignsViewProps> = ({
+  socios,
+  gymName = 'Nitrix',
+}) => {
   const [minDaysOverdue, setMinDaysOverdue] = useState<InactivityThreshold>(15);
   const [searchQuery, setSearchQuery] = useState('');
   const [promoText, setPromoText] = useState('bonificación especial de regreso esta semana');
   const [msgTemplate, setMsgTemplate] = useState(
-    '¡Hola {nombre}! Te extrañamos en Nitrix. Volvé esta semana con {promo} y retomá tu entrenamiento. ¡Escribinos y te reactivamos el pase!'
+    `¡Hola {nombre}! Te extrañamos en ${gymName}. Volvé esta semana con {promo} y retomá tu entrenamiento. ¡Escribinos y te reactivamos el pase!`
   );
   const [sentIds, setSentIds] = useState<Record<string, boolean>>({});
 

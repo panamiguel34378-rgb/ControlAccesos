@@ -252,8 +252,12 @@ export default function App() {
             onClick={() => setActiveTab('recepcion')}
             className="flex items-center gap-2.5 rounded font-display text-2xl font-bold tracking-wide text-zinc-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
           >
-            <NitrixLogo logoUrl={gymSettings.logoUrl} sizeClass="h-8 w-8" />
-            <span>Nitrix</span>
+            <NitrixLogo
+              logoUrl={gymSettings.logoUrl}
+              gymName={gymSettings.gymName}
+              sizeClass="h-8 w-8"
+            />
+            <span>{gymSettings.gymName || 'Nitrix'}</span>
           </button>
 
           {/* Zone 2: Desktop Single-line Nav Links */}
@@ -385,6 +389,7 @@ export default function App() {
             pagos={pagos}
             accesos={accesos}
             cuotaEstandar={gymSettings.cuotaEstandar}
+            gymName={gymSettings.gymName}
             loading={dataLoading}
             showNewModal={showNewModal}
             onOpenNewModal={() => setShowNewModal(true)}
@@ -406,7 +411,11 @@ export default function App() {
         )}
 
         {activeTab === 'campanas' && (
-          <CampaignsView socios={socios} accesos={accesos} />
+          <CampaignsView
+            socios={socios}
+            accesos={accesos}
+            gymName={gymSettings.gymName}
+          />
         )}
       </main>
 
@@ -435,7 +444,9 @@ export default function App() {
             }`}
           >
             <QrCode className="h-5 w-5" />
-            <span className="text-[11px] font-medium tracking-tight">Control Acceso</span>
+            <span className="text-[10px] font-medium tracking-tight whitespace-nowrap">
+              Control de Acceso
+            </span>
           </button>
 
           <button

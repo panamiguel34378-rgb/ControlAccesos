@@ -3,17 +3,21 @@ import { Acceso, GymSettings, Pago, Socio } from '../types/gym';
 const SOCIOS_CACHE_KEY = 'nitrix_cache_socios_v1';
 const PAGOS_CACHE_KEY = 'nitrix_cache_pagos_v1';
 const ACCESOS_CACHE_KEY = 'nitrix_cache_accesos_v1';
-const FOTO_TOKEN_INDEX_KEY = 'nitrix_cache_foto_token_index_v1';
-const FOTO_KEY_PREFIX = 'nitrix_cache_foto_';
-const FICHA_KEY_PREFIX = 'nitrix_cache_ficha_';
 const GYM_SETTINGS_KEY = 'nitrix_gym_settings_v1';
 
+export const DEFAULT_GYM_NAME = 'Nitrix';
 export const DEFAULT_CUOTA_ESTANDAR = 31000;
 
-// In-memory mirrors for zero-latency reads even if localStorage quota is tight
+// Strictly in-session memory for temporary image previews / offline uploads (NEVER persisted as base64 in localStorage)
 const memoryFotoById = new Map<string, string>();
 const memoryFotoByToken = new Map<string, string>();
 const memoryFichaByPath = new Map<string, string>();
+let memorySessionGymLogo: string | null = null;
+let legacyCleaned = false;
+
+function isDataUri(value?: string | null): boolean {
+  return typeof value === 'string' && value.trim().toLowerCase().startsWith('data:');
+}
 
 function safeGetStorage(key: string): string | null {
   try {
@@ -32,46 +36,131 @@ function safeSetStorage(key: string, value: string): boolean {
   }
 }
 
+/**
+ * Purges any legacy base64 image keys from localStorage to keep local cache strictly lightweight.
+ */
+export function cleanupLegacyBase64Storage(): void {
+  if (legacyCleaned) return;
+  legacyCleaned = true;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (!key) continue;
+      if (
+        key.startsWith('nitrix_cache_foto_') ||
+        key.startsWith('nitrix_cache_ficha_') ||
+        key.startsWith('forza_cache_foto_') ||
+        key.startsWith('forza_cache_ficha_') ||
+        key === 'nitrix_cache_foto_token_index_v1' ||
+        key === 'forza_cache_foto_token_index_v1'
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const k of keysToRemove) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage access issues
+  }
+}
+
+export function setSessionGymLogo(dataUrl: string | null): void {
+  memorySessionGymLogo = dataUrl || null;
+}
+
+export function getSessionGymLogo(): string | null {
+  return memorySessionGymLogo;
+}
+
 export function loadGymSettings(): GymSettings {
+  cleanupLegacyBase64Storage();
   const raw = safeGetStorage(GYM_SETTINGS_KEY);
   if (!raw) {
-    return { cuotaEstandar: DEFAULT_CUOTA_ESTANDAR, logoUrl: null };
+    return {
+      gymName: DEFAULT_GYM_NAME,
+      cuotaEstandar: DEFAULT_CUOTA_ESTANDAR,
+      logoUrl: null,
+    };
   }
   try {
     const parsed = JSON.parse(raw) as Partial<GymSettings>;
+    const gymName =
+      typeof parsed.gymName === 'string' && parsed.gymName.trim().length > 0
+        ? parsed.gymName.trim().slice(0, 60)
+        : DEFAULT_GYM_NAME;
     const cuota =
       typeof parsed.cuotaEstandar === 'number' &&
       Number.isFinite(parsed.cuotaEstandar) &&
       parsed.cuotaEstandar >= 0
         ? parsed.cuotaEstandar
         : DEFAULT_CUOTA_ESTANDAR;
-    const logoUrl =
-      typeof parsed.logoUrl === 'string' && parsed.logoUrl.length > 0
-        ? parsed.logoUrl
+    const rawLogo =
+      typeof parsed.logoUrl === 'string' && parsed.logoUrl.trim().length > 0
+        ? parsed.logoUrl.trim()
         : null;
-    return { cuotaEstandar: cuota, logoUrl };
+    // Never load or keep data: URI strings from localStorage
+    const logoUrl = rawLogo && !isDataUri(rawLogo) ? rawLogo : null;
+    return { gymName, cuotaEstandar: cuota, logoUrl };
   } catch {
-    return { cuotaEstandar: DEFAULT_CUOTA_ESTANDAR, logoUrl: null };
+    return {
+      gymName: DEFAULT_GYM_NAME,
+      cuotaEstandar: DEFAULT_CUOTA_ESTANDAR,
+      logoUrl: null,
+    };
   }
 }
 
 export function saveGymSettings(settings: GymSettings): GymSettings {
+  cleanupLegacyBase64Storage();
+  const cleanName =
+    typeof settings.gymName === 'string' && settings.gymName.trim().length > 0
+      ? settings.gymName.trim().slice(0, 60)
+      : DEFAULT_GYM_NAME;
+
+  const cuotaEstandar =
+    Number.isFinite(settings.cuotaEstandar) && settings.cuotaEstandar >= 0
+      ? Math.round(settings.cuotaEstandar)
+      : DEFAULT_CUOTA_ESTANDAR;
+
+  let persistedLogoUrl: string | null = null;
+  if (settings.logoUrl && isDataUri(settings.logoUrl)) {
+    // Keep base64 logo strictly in session memory; store only lightweight reference in localStorage
+    memorySessionGymLogo = settings.logoUrl;
+    persistedLogoUrl = 'session-memory';
+  } else if (settings.logoUrl && settings.logoUrl.trim().length > 0) {
+    if (settings.logoUrl !== 'session-memory') {
+      memorySessionGymLogo = null;
+    }
+    persistedLogoUrl = settings.logoUrl.trim().slice(0, 300);
+  } else {
+    memorySessionGymLogo = null;
+    persistedLogoUrl = null;
+  }
+
   const normalized: GymSettings = {
-    cuotaEstandar:
-      Number.isFinite(settings.cuotaEstandar) && settings.cuotaEstandar >= 0
-        ? Math.round(settings.cuotaEstandar)
-        : DEFAULT_CUOTA_ESTANDAR,
-    logoUrl: settings.logoUrl || null,
+    gymName: cleanName,
+    cuotaEstandar,
+    logoUrl: persistedLogoUrl,
   };
   safeSetStorage(GYM_SETTINGS_KEY, JSON.stringify(normalized));
   return normalized;
 }
 
 export function saveCachedSocios(socios: Socio[]): void {
-  safeSetStorage(SOCIOS_CACHE_KEY, JSON.stringify(socios));
+  cleanupLegacyBase64Storage();
+  // Strip any accidental base64 strings before saving lightweight structured records
+  const lightweight = socios.map((s) => ({
+    ...s,
+    foto_url: isDataUri(s.foto_url) ? 'session-memory' : s.foto_url ?? null,
+    ficha_url: isDataUri(s.ficha_url) ? null : s.ficha_url ?? null,
+  }));
+  safeSetStorage(SOCIOS_CACHE_KEY, JSON.stringify(lightweight));
 }
 
 export function loadCachedSocios(): Socio[] {
+  cleanupLegacyBase64Storage();
   const raw = safeGetStorage(SOCIOS_CACHE_KEY);
   if (!raw) return [];
   try {
@@ -83,7 +172,7 @@ export function loadCachedSocios(): Socio[] {
 }
 
 export function saveCachedPagos(pagos: Pago[]): void {
-  safeSetStorage(PAGOS_CACHE_KEY, JSON.stringify(pagos.slice(0, 500)));
+  safeSetStorage(PAGOS_CACHE_KEY, JSON.stringify(pagos.slice(0, 400)));
 }
 
 export function loadCachedPagos(): Pago[] {
@@ -98,8 +187,8 @@ export function loadCachedPagos(): Pago[] {
 }
 
 export function saveCachedAccesos(accesos: Acceso[]): void {
-  // Keep latest 300 check-ins in local backup cache
-  safeSetStorage(ACCESOS_CACHE_KEY, JSON.stringify(accesos.slice(0, 300)));
+  // Keep latest 150 recent check-ins in lightweight local backup cache
+  safeSetStorage(ACCESOS_CACHE_KEY, JSON.stringify(accesos.slice(0, 150)));
 }
 
 export function loadCachedAccesos(): Acceso[] {
@@ -119,6 +208,9 @@ export function appendCachedAcceso(acceso: Acceso): void {
   saveCachedAccesos(deduped);
 }
 
+/**
+ * Stores member photo ONLY in session memory (never in localStorage).
+ */
 export function saveCachedSocioPhoto(
   socioId: string,
   qrToken: string,
@@ -129,74 +221,29 @@ export function saveCachedSocioPhoto(
   if (qrToken) {
     memoryFotoByToken.set(qrToken, dataUrl);
   }
-
-  safeSetStorage(`${FOTO_KEY_PREFIX}${socioId}`, dataUrl);
-
-  if (qrToken) {
-    const indexRaw = safeGetStorage(FOTO_TOKEN_INDEX_KEY);
-    let index: Record<string, string> = {};
-    if (indexRaw) {
-      try {
-        index = JSON.parse(indexRaw) as Record<string, string>;
-      } catch {
-        index = {};
-      }
-    }
-    index[qrToken] = socioId;
-    safeSetStorage(FOTO_TOKEN_INDEX_KEY, JSON.stringify(index));
-  }
 }
 
 export function loadCachedSocioPhoto(socioId?: string | null, qrToken?: string | null): string | null {
   if (socioId) {
     const mem = memoryFotoById.get(socioId);
     if (mem) return mem;
-    const stored = safeGetStorage(`${FOTO_KEY_PREFIX}${socioId}`);
-    if (stored) {
-      memoryFotoById.set(socioId, stored);
-      return stored;
-    }
   }
-
   if (qrToken) {
     const memTok = memoryFotoByToken.get(qrToken);
     if (memTok) return memTok;
-    const indexRaw = safeGetStorage(FOTO_TOKEN_INDEX_KEY);
-    if (indexRaw) {
-      try {
-        const index = JSON.parse(indexRaw) as Record<string, string>;
-        const mappedId = index[qrToken];
-        if (mappedId) {
-          const stored = safeGetStorage(`${FOTO_KEY_PREFIX}${mappedId}`);
-          if (stored) {
-            memoryFotoById.set(mappedId, stored);
-            memoryFotoByToken.set(qrToken, stored);
-            return stored;
-          }
-        }
-      } catch {
-        // ignore malformed index
-      }
-    }
   }
-
   return null;
 }
 
+/**
+ * Stores medical waiver preview ONLY in session memory (never in localStorage).
+ */
 export function saveCachedFicha(fichaPath: string, dataUrl: string): void {
   if (!fichaPath || !dataUrl) return;
   memoryFichaByPath.set(fichaPath, dataUrl);
-  safeSetStorage(`${FICHA_KEY_PREFIX}${fichaPath}`, dataUrl);
 }
 
 export function loadCachedFicha(fichaPath: string): string | null {
   if (!fichaPath) return null;
-  const mem = memoryFichaByPath.get(fichaPath);
-  if (mem) return mem;
-  const stored = safeGetStorage(`${FICHA_KEY_PREFIX}${fichaPath}`);
-  if (stored) {
-    memoryFichaByPath.set(fichaPath, stored);
-    return stored;
-  }
-  return null;
+  return memoryFichaByPath.get(fichaPath) || null;
 }

@@ -24,11 +24,13 @@ import {
   loadCachedPagos,
   loadCachedSocioPhoto,
   loadCachedSocios,
+  loadGymSettings,
   saveCachedAccesos,
   saveCachedFicha,
   saveCachedPagos,
   saveCachedSocioPhoto,
   saveCachedSocios,
+  setSessionGymLogo,
 } from './localCache';
 import { isSupabaseConfigured, supabase } from './supabaseClient';
 
@@ -189,7 +191,7 @@ export async function fetchGymDashboardData(): Promise<{
         const localFoto = loadCachedSocioPhoto(s.id, s.qr_token);
         return {
           ...s,
-          foto_url: s.foto_url || (localFoto ? 'local-cache' : null),
+          foto_url: s.foto_url || (localFoto ? 'session-memory' : null),
         };
       });
 
@@ -351,10 +353,10 @@ export async function createSocioWithPayment(input: {
             createdSocio = { ...createdSocio, foto_url: storageRef };
           }
         } catch {
-          createdSocio = { ...createdSocio, foto_url: 'local-cache' };
+          createdSocio = { ...createdSocio, foto_url: 'session-memory' };
         }
       } else if (input.fotoDataUrl) {
-        createdSocio = { ...createdSocio, foto_url: 'local-cache' };
+        createdSocio = { ...createdSocio, foto_url: 'session-memory' };
       }
     }
 
@@ -431,7 +433,7 @@ export async function createSocioWithPayment(input: {
   }
 
   if (input.fotoDataUrl) {
-    fotoUrl = 'local-cache';
+    fotoUrl = 'session-memory';
     saveCachedSocioPhoto(socioId, qrToken, input.fotoDataUrl);
   }
 
@@ -498,7 +500,7 @@ export async function uploadSocioPhoto(input: {
 
     const fallbackSocio: Socio = {
       ...input.socio,
-      foto_url: storageRef || 'local-cache',
+      foto_url: storageRef || 'session-memory',
     };
     saveCachedSocios(
       loadCachedSocios().map((s) => (s.id === fallbackSocio.id ? fallbackSocio : s))
@@ -509,7 +511,7 @@ export async function uploadSocioPhoto(input: {
   const store = getMemoryStore();
   const updatedSocio: Socio = {
     ...input.socio,
-    foto_url: 'local-cache',
+    foto_url: 'session-memory',
   };
   store.socios = store.socios.map((s) => (s.id === updatedSocio.id ? updatedSocio : s));
   saveCachedSocios(store.socios);
@@ -519,13 +521,14 @@ export async function uploadSocioPhoto(input: {
 export async function resolveSocioPhotoUrl(socio: Socio | null): Promise<string | null> {
   if (!socio) return null;
 
-  // Check instant local cache by id or qr_token first
-  const cached = loadCachedSocioPhoto(socio.id, socio.qr_token);
+  // Check instant in-session memory by id or qr_token
+  const sessionPhoto = loadCachedSocioPhoto(socio.id, socio.qr_token);
 
   if (
     isSupabaseConfigured &&
     supabase &&
     socio.foto_url &&
+    socio.foto_url !== 'session-memory' &&
     socio.foto_url !== 'local-cache'
   ) {
     if (socio.foto_url.startsWith('data:image/')) {
@@ -541,11 +544,60 @@ export async function resolveSocioPhotoUrl(socio: Socio | null): Promise<string 
         return data.signedUrl;
       }
     } catch {
-      // Fallback to cached photo below
+      // Fallback to in-session memory photo below
     }
   }
 
-  return cached;
+  return sessionPhoto;
+}
+
+export async function uploadGymLogo(
+  logoBlob: Blob,
+  logoDataUrl: string
+): Promise<string> {
+  setSessionGymLogo(logoDataUrl);
+
+  if (isSupabaseConfigured && supabase) {
+    const logoPath = 'gym-assets/nitrix-logo.png';
+    try {
+      const { error } = await supabase.storage
+        .from(FOTOS_BUCKET)
+        .upload(logoPath, logoBlob, {
+          contentType: 'image/png',
+          upsert: true,
+        });
+      if (!error) {
+        return `${FOTOS_BUCKET}:${logoPath}`;
+      }
+    } catch {
+      // Fallback to session-memory ref
+    }
+  }
+
+  return 'session-memory';
+}
+
+export async function resolveGymLogoUrl(logoRef: string | null): Promise<string | null> {
+  if (!logoRef || logoRef === 'session-memory' || logoRef.startsWith('data:')) {
+    return null;
+  }
+  if (!logoRef.includes(':') || logoRef.startsWith('http://') || logoRef.startsWith('https://') || logoRef.startsWith('/')) {
+    return logoRef;
+  }
+  if (isSupabaseConfigured && supabase) {
+    try {
+      const { bucket, path } = parseStorageRef(logoRef, FOTOS_BUCKET);
+      const { data, error } = await supabase.storage
+        .from(bucket)
+        .createSignedUrl(path, SIGNED_URL_TTL_SECONDS);
+      if (!error && data?.signedUrl) {
+        return data.signedUrl;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
 }
 
 export async function uploadSocioFicha(input: {
@@ -959,8 +1011,9 @@ export async function fetchPublicCarnet(token: string): Promise<CarnetPublico | 
   if (!socio) return null;
 
   const dias = diffDaysFromToday(socio.fecha_vencimiento);
+  const settings = loadGymSettings();
   return {
-    gym_nombre: 'Nitrix',
+    gym_nombre: settings.gymName || 'Nitrix',
     nombre: socio.nombre,
     fecha_vencimiento: socio.fecha_vencimiento,
     qr_token: socio.qr_token,

@@ -56,10 +56,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
     <main className="flex min-h-screen flex-col items-center justify-center bg-zinc-950 px-4 py-10">
       <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 sm:p-8">
         <div className="flex items-center gap-3">
-          <NitrixLogo logoUrl={settings.logoUrl} sizeClass="h-11 w-11" />
+          <NitrixLogo
+            logoUrl={settings.logoUrl}
+            gymName={settings.gymName}
+            sizeClass="h-11 w-11"
+          />
           <div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-zinc-100">
-              Nitrix
+              {settings.gymName || 'Nitrix'}
             </h1>
             <p className="text-xs text-zinc-400">Acceso Administración</p>
           </div>

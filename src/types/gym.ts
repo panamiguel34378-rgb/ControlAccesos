@@ -56,7 +56,9 @@ export interface AdminSession {
 }
 
 export interface GymSettings {
+  gymName: string;
   cuotaEstandar: number;
   logoUrl: string | null;
 }
+
 

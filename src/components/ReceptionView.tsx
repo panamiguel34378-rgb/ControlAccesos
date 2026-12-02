@@ -62,6 +62,7 @@ interface ReceptionViewProps {
   pagos: Pago[];
   accesos: Acceso[];
   cuotaEstandar: number;
+  gymName?: string;
   loading: boolean;
   showNewModal: boolean;
   onOpenNewModal: () => void;
@@ -145,6 +146,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   pagos,
   accesos,
   cuotaEstandar,
+  gymName = 'Nitrix',
   loading,
   showNewModal,
   onOpenNewModal,
@@ -563,7 +565,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
   const getWhatsAppQrLink = (socio: Socio) => {
     const carnetUrl = getCarnetUrl(socio);
-    const msg = `¡Hola ${socio.nombre}! Bienvenido/a a Nitrix. Acá tenés el enlace directo a tu Carnet Digital con tu QR de acceso (vencimiento ${formatDateAR(
+    const msg = `¡Hola ${socio.nombre}! Bienvenido/a a ${gymName}. Acá tenés el enlace directo a tu Carnet Digital con tu QR de acceso (vencimiento ${formatDateAR(
       socio.fecha_vencimiento
     )}): ${carnetUrl}`;
     return buildWhatsAppUrl(socio.telefono, msg);
@@ -701,7 +703,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         socio,
         url,
         loading: false,
-        error: url ? null : 'No se encontró la foto en el servidor ni en caché local.',
+        error: url ? null : 'No se encontró la foto en Storage ni en la sesión actual.',
       });
     } catch {
       setFotoViewer({
@@ -1710,7 +1712,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                         : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
-                    Registrar cobro hoy
+                    Cobrar ahora
                   </button>
                   <button
                     type="button"
@@ -1721,7 +1723,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                         : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
-                    Solo alta / migración sin cobrar hoy
+                    Solo alta / migración (sin sumar a la caja de hoy)
                   </button>
                 </div>
               </div>
@@ -1983,6 +1985,9 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                     className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-10 pr-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
                   />
                 </div>
+                <p className="mt-1 text-xs text-zinc-500">
+                  Sugerido +30 días ({formatDateAR(renewPreviewDate)}). Podés editarla manualmente.
+                </p>
               </div>
 
               <div>
