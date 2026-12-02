@@ -9,8 +9,9 @@
 1. **Marca e identidad:** El gimnasio se llama **Nitrix** (soporte de logo `/logo-nitrix.png` con fallback y configuración editable). No reintroducir referencias a "Forza Gym" ni botones de simulación en Control de Acceso.
 2. **Cuota y vencimientos:** Usar un único campo de monto prellenado con el valor configurable del dueño (sin botones fijos de precios). Permitir editar `fecha_vencimiento` en altas y renovaciones.
 3. **Alta / migración vs. cobro:** El modo de migración / alta sin cobro no debe generar registros de pago ni sumar a la caja del día. Prevenir duplicados por doble clic.
-4. **Control de acceso:** Solo contar ingresos permitidos del día (no registrar salidas). Detectar re-escaneo en el mismo día con aviso explícito y manejo claro de búsquedas con múltiples coincidencias.
+4. **Control de acceso:** Sin simuladores ni registro de salidas; solo contar ingresos permitidos del día. Detectar re-escaneo en el mismo día con aviso explícito y manejo claro de búsquedas con múltiples coincidencias.
 5. **Campañas:** Enfocar campañas únicamente en reactivación de socios inactivos por WhatsApp (sin perseguir cuotas recién vencidas por mensaje).
+6. **Respaldo legal:** Mantener accesible la Política de Privacidad (Ley N° 25.326 / AAIP, Argentina) y los Términos de Uso (`src/components/LegalModal.tsx`) desde Login y Carnet Digital.
 
 ## Comandos de Validación Obligatorios
 Antes de dar por cerrado un cambio o subir a producción:

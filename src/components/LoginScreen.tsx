@@ -4,6 +4,7 @@ import { isSupabaseConfigured } from '../services/supabaseClient';
 import { signInAdmin } from '../services/gymRepository';
 import { loadGymSettings } from '../services/localCache';
 import { AdminSession } from '../types/gym';
+import { LegalModal, LegalTab } from './LegalModal';
 import { NitrixLogo } from './NitrixLogo';
 
 interface LoginScreenProps {
@@ -15,6 +16,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
   const settings = loadGymSettings();
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -142,6 +144,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
           </div>
         )}
       </div>
+
+      <footer className="mt-6 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-zinc-500">
+        <button
+          type="button"
+          onClick={() => setLegalTab('privacidad')}
+          className="transition-colors hover:text-zinc-300 hover:underline underline-offset-4"
+        >
+          Política de Privacidad
+        </button>
+        <span aria-hidden="true" className="text-zinc-700">·</span>
+        <button
+          type="button"
+          onClick={() => setLegalTab('terminos')}
+          className="transition-colors hover:text-zinc-300 hover:underline underline-offset-4"
+        >
+          Términos de Uso
+        </button>
+      </footer>
+
+      <LegalModal
+        open={legalTab !== null}
+        initialTab={legalTab || 'privacidad'}
+        gymName={settings.gymName || 'Nitrix'}
+        onClose={() => setLegalTab(null)}
+      />
     </main>
   );
 };

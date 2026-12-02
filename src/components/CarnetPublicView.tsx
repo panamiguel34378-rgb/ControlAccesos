@@ -5,6 +5,7 @@ import { fetchPublicCarnet } from '../services/gymRepository';
 import { loadGymSettings } from '../services/localCache';
 import { CarnetPublico } from '../types/gym';
 import { formatDateAR } from '../utils/dates';
+import { LegalModal, LegalTab } from './LegalModal';
 import { NitrixLogo } from './NitrixLogo';
 
 interface CarnetPublicViewProps {
@@ -16,6 +17,7 @@ export const CarnetPublicView: React.FC<CarnetPublicViewProps> = ({ token }) => 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => new Date());
+  const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
   const settings = loadGymSettings();
 
   useEffect(() => {
@@ -165,6 +167,31 @@ export const CarnetPublicView: React.FC<CarnetPublicViewProps> = ({ token }) => 
           </div>
         )}
       </div>
+
+      <footer className="mt-5 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-zinc-500">
+        <button
+          type="button"
+          onClick={() => setLegalTab('privacidad')}
+          className="transition-colors hover:text-zinc-300 hover:underline underline-offset-4"
+        >
+          Política de Privacidad
+        </button>
+        <span aria-hidden="true" className="text-zinc-700">·</span>
+        <button
+          type="button"
+          onClick={() => setLegalTab('terminos')}
+          className="transition-colors hover:text-zinc-300 hover:underline underline-offset-4"
+        >
+          Términos de Uso
+        </button>
+      </footer>
+
+      <LegalModal
+        open={legalTab !== null}
+        initialTab={legalTab || 'privacidad'}
+        gymName={settings.gymName || carnet?.gym_nombre || 'Nitrix'}
+        onClose={() => setLegalTab(null)}
+      />
     </main>
   );
 };
