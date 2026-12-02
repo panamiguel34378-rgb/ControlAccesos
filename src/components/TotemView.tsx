@@ -13,14 +13,16 @@ import {
   UserCheck,
   XCircle,
 } from 'lucide-react';
-import { TotemCheckOutcome } from '../services/gymRepository';
+import {
+  countIngresosHoy,
+  findManualSocioMatches,
+  resolveManualAccessInput,
+  TotemCheckOutcome,
+} from '../services/gymRepository';
 import { Acceso, Socio } from '../types/gym';
 import {
   getSocioStatus,
   getTodayISO,
-  isSameLocalDay,
-  normalizeSearchText,
-  sanitizePhone,
   sanitizeQrToken,
 } from '../utils/dates';
 import {
@@ -130,28 +132,14 @@ export const TotemView: React.FC<TotemViewProps> = ({
   const today = getTodayISO();
 
   const ingresosHoyCount = useMemo(
-    () =>
-      accesos.filter((a) => a.permitido && isSameLocalDay(a.fecha_acceso, today)).length,
+    () => countIngresosHoy(accesos, today),
     [accesos, today]
   );
 
-  const manualMatches = useMemo(() => {
-    const trimmed = manualQuery.trim();
-    if (trimmed.length < 2) return [];
-    const q = normalizeSearchText(trimmed);
-    const digits = sanitizePhone(trimmed);
-    const results: Socio[] = [];
-    for (const s of socios) {
-      const nameHit = q ? normalizeSearchText(s.nombre).includes(q) : false;
-      const phoneHit = digits.length >= 3 ? sanitizePhone(s.telefono).includes(digits) : false;
-      const tokenHit = q ? s.qr_token.toLowerCase().includes(q) : false;
-      if (nameHit || phoneHit || tokenHit) {
-        results.push(s);
-        if (results.length >= 6) break;
-      }
-    }
-    return results;
-  }, [socios, manualQuery]);
+  const manualMatches = useMemo(
+    () => findManualSocioMatches(manualQuery, socios),
+    [socios, manualQuery]
+  );
 
   const showTimedOverlay = useCallback((next: FeedbackOverlayState, ms: number) => {
     if (overlayTimerRef.current) {
@@ -445,41 +433,18 @@ export const TotemView: React.FC<TotemViewProps> = ({
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = manualQuery.trim();
-    if (!trimmed) {
-      setManualError('Ingresá un nombre, teléfono o token QR.');
-      return;
-    }
+    const resolution = resolveManualAccessInput(manualQuery, socios);
 
-    if (manualMatches.length === 1) {
-      const target = manualMatches[0];
-      setManualQuery('');
-      isManualTypingRef.current = false;
-      manualInputRef.current?.blur();
-      processScan(target.qr_token, 'manual');
-      return;
-    }
-
-    if (manualMatches.length > 1) {
-      setManualError('Hay varios socios coincidentes. Seleccioná uno de la lista.');
-      return;
-    }
-
-    const cleaned = sanitizeQrToken(trimmed);
-    const looksLikeQrToken =
-      Boolean(cleaned) &&
-      (trimmed.includes('/carnet/') || /\d|[-_.]/.test(cleaned) || cleaned.length >= 10);
-
-    if (looksLikeQrToken) {
+    if (resolution.kind === 'single_match' || resolution.kind === 'token_lookup') {
       setManualError(null);
       setManualQuery('');
       isManualTypingRef.current = false;
       manualInputRef.current?.blur();
-      processScan(cleaned, 'manual');
+      processScan(resolution.token, 'manual');
       return;
     }
 
-    setManualError('No se encontró ningún socio coincidente. Verificá el nombre o pegá el token QR.');
+    setManualError(resolution.error);
   };
 
   const handlePickManualSocio = (socio: Socio) => {

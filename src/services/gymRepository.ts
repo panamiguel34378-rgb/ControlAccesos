@@ -13,6 +13,7 @@ import {
   getTodayISO,
   isSameLocalDay,
   isValidISODate,
+  normalizeSearchText,
   sanitizeNombre,
   sanitizePhone,
   sanitizeQrToken,
@@ -1179,5 +1180,80 @@ export async function fetchPublicCarnet(token: string): Promise<CarnetPublico | 
     qr_token: socio.qr_token,
     activo: dias >= 0,
     dias_restantes: dias,
+  };
+}
+
+export function countIngresosHoy(
+  accesos: Acceso[],
+  targetISODate: string = getTodayISO()
+): number {
+  return accesos.filter(
+    (a) => a.permitido && isSameLocalDay(a.fecha_acceso, targetISODate)
+  ).length;
+}
+
+export function findManualSocioMatches(
+  query: string,
+  socios: Socio[],
+  limit = 6
+): Socio[] {
+  const trimmed = query.trim();
+  if (trimmed.length < 2) return [];
+  const q = normalizeSearchText(trimmed);
+  const digits = sanitizePhone(trimmed);
+  const results: Socio[] = [];
+  for (const s of socios) {
+    const nameHit = q ? normalizeSearchText(s.nombre).includes(q) : false;
+    const phoneHit = digits.length >= 3 ? sanitizePhone(s.telefono).includes(digits) : false;
+    const tokenHit = q ? s.qr_token.toLowerCase().includes(q) : false;
+    if (nameHit || phoneHit || tokenHit) {
+      results.push(s);
+      if (results.length >= limit) break;
+    }
+  }
+  return results;
+}
+
+export type ManualAccessResolution =
+  | { kind: 'empty'; error: string }
+  | { kind: 'single_match'; token: string; socio: Socio }
+  | { kind: 'ambiguous'; matches: Socio[]; error: string }
+  | { kind: 'token_lookup'; token: string }
+  | { kind: 'no_match'; error: string };
+
+export function resolveManualAccessInput(
+  rawQuery: string,
+  socios: Socio[]
+): ManualAccessResolution {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) {
+    return { kind: 'empty', error: 'Ingresá un nombre, teléfono o token QR.' };
+  }
+
+  const matches = findManualSocioMatches(trimmed, socios);
+  if (matches.length === 1) {
+    return { kind: 'single_match', token: matches[0].qr_token, socio: matches[0] };
+  }
+
+  if (matches.length > 1) {
+    return {
+      kind: 'ambiguous',
+      matches,
+      error: 'Hay varios socios coincidentes. Seleccioná uno de la lista.',
+    };
+  }
+
+  const cleaned = sanitizeQrToken(trimmed);
+  const looksLikeQrToken =
+    Boolean(cleaned) &&
+    (trimmed.includes('/carnet/') || /\d|[-_.]/.test(cleaned) || cleaned.length >= 10);
+
+  if (looksLikeQrToken) {
+    return { kind: 'token_lookup', token: cleaned };
+  }
+
+  return {
+    kind: 'no_match',
+    error: 'No se encontró ningún socio coincidente. Verificá el nombre o pegá el token QR.',
   };
 }
