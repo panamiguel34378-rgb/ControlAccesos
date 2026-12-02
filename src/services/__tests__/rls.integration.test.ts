@@ -38,7 +38,7 @@ async function signInRole(email: string, password: string) {
   return client;
 }
 
-describe.runIf(hasConfig)('Integracion RLS y restricciones en Supabase (Nitrix)', () => {
+describe.runIf(hasConfig)('Integracion RLS, seguridad y restricciones en Supabase (Nitrix)', () => {
   const createdSocioIds: string[] = [];
   const testDni = `99${Date.now().toString().slice(-6)}`;
 
@@ -46,6 +46,25 @@ describe.runIf(hasConfig)('Integracion RLS y restricciones en Supabase (Nitrix)'
     if (!hasConfig || createdSocioIds.length === 0) return;
     const adminClient = await signInRole(adminEmail, adminPassword);
     await adminClient.from('socios').delete().in('id', createdSocioIds);
+  });
+
+  it('bloquea a un usuario sin sesion (anon) para leer o escribir socios', async () => {
+    const anonClient = makeClient();
+
+    const { data: sociosAnon, error: readError } = await anonClient
+      .from('socios')
+      .select('id')
+      .limit(5);
+
+    const lecturaBloqueada = Boolean(readError) || (sociosAnon?.length ?? 0) === 0;
+    expect(lecturaBloqueada).toBe(true);
+
+    const { error: insertError } = await anonClient.from('socios').insert({
+      nombre: 'Intruso Sin Sesion',
+      telefono: '5491199999999',
+      fecha_vencimiento: '2027-01-01',
+    });
+    expect(insertError).not.toBeNull();
   });
 
   it('bloquea a accesos para crear socios y registrar pagos, pero permite leer socios', async () => {
@@ -70,7 +89,7 @@ describe.runIf(hasConfig)('Integracion RLS y restricciones en Supabase (Nitrix)'
     expect(insertPagoError).not.toBeNull();
   });
 
-  it('permite a recepcion crear y editar socios, pero le impide borrar socios', async () => {
+  it('permite a recepcion crear socios, bloquea DNI duplicado y le impide borrar socios', async () => {
     const recepcionClient = await signInRole(recepcionEmail, recepcionPassword);
 
     const { data: creado, error: insertError } = await recepcionClient
@@ -109,7 +128,35 @@ describe.runIf(hasConfig)('Integracion RLS y restricciones en Supabase (Nitrix)'
     expect(bloqueadoPorError || bloqueadoPorCeroFilas).toBe(true);
   });
 
-  it('permite a admin eliminar socios y ver perfiles de usuarios', async () => {
+  it('bloquea escalada de rol de recepcion a admin y limita lectura de perfiles desde accesos', async () => {
+    const recepcionClient = await signInRole(recepcionEmail, recepcionPassword);
+    const { data: authData } = await recepcionClient.auth.getUser();
+    const recepcionUserId = authData.user?.id;
+
+    expect(recepcionUserId).toBeTruthy();
+    if (!recepcionUserId) return;
+
+    const { data: escalated, error: updateRolError } = await recepcionClient
+      .from('perfiles_usuarios')
+      .update({ rol: 'admin' })
+      .eq('id', recepcionUserId)
+      .select('rol');
+
+    const escaladaBloqueada = Boolean(updateRolError) || (escalated?.length ?? 0) === 0;
+    expect(escaladaBloqueada).toBe(true);
+
+    const accesosClient = await signInRole(accesosEmail, accesosPassword);
+    const { data: perfilesVisibles, error: readPerfilesError } = await accesosClient
+      .from('perfiles_usuarios')
+      .select('id, rol');
+
+    const sinFugaAdmin =
+      Boolean(readPerfilesError) ||
+      (perfilesVisibles ?? []).every((fila) => fila.rol !== 'admin');
+    expect(sinFugaAdmin).toBe(true);
+  });
+
+  it('permite a admin eliminar socios creados durante la prueba', async () => {
     const adminClient = await signInRole(adminEmail, adminPassword);
 
     const { data: creado, error: insertError } = await adminClient
