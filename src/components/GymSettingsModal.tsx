@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2, RotateCcw, Settings, Upload, X } from 'lucide-react';
 import { uploadGymLogo } from '../services/gymRepository';
-import { DEFAULT_GYM_NAME, setSessionGymLogo } from '../services/localCache';
+import { DEFAULT_GYM_NAME, sanitizeLogoRef, setSessionGymLogo } from '../services/localCache';
 import { GymSettings } from '../types/gym';
 import { formatARS } from '../utils/dates';
 import { compressGymLogo } from '../utils/imageCompression';
@@ -83,9 +83,14 @@ export const GymSettingsModal: React.FC<GymSettingsModalProps> = ({
     }
 
     const trimmedLogo = logoInput.trim();
+    if (trimmedLogo.length > 0 && !sanitizeLogoRef(trimmedLogo)) {
+      setError('La ruta o URL del logo no es válida (usá /ruta, https:// o dejalo vacío).');
+      return;
+    }
+
     const finalLogoUrl =
       trimmedLogo.length > 0
-        ? trimmedLogo
+        ? sanitizeLogoRef(trimmedLogo)
         : previewLogoRef === 'session-memory'
         ? 'session-memory'
         : null;

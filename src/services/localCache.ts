@@ -8,6 +8,8 @@ const GYM_SETTINGS_KEY = 'nitrix_gym_settings_v1';
 export const DEFAULT_GYM_NAME = 'Nitrix';
 export const DEFAULT_CUOTA_ESTANDAR = 31000;
 
+const MAX_REF_LENGTH = 512;
+
 // Strictly in-session memory for temporary image previews / offline uploads (NEVER persisted as base64 in localStorage)
 const memoryFotoById = new Map<string, string>();
 const memoryFotoByToken = new Map<string, string>();
@@ -17,6 +19,44 @@ let legacyCleaned = false;
 
 function isDataUri(value?: string | null): boolean {
   return typeof value === 'string' && value.trim().toLowerCase().startsWith('data:');
+}
+
+function isUnsafeScheme(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return (
+    lower.startsWith('javascript:') ||
+    lower.startsWith('vbscript:') ||
+    lower.startsWith('data:')
+  );
+}
+
+/**
+ * Validates that a reference stored in localStorage is strictly lightweight and safe
+ * (never base64 data URIs, never unsafe script schemes, never oversized strings).
+ */
+export function isSafeLightweightRef(value?: string | null): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_REF_LENGTH) return false;
+  if (isUnsafeScheme(trimmed)) return false;
+  return true;
+}
+
+export function sanitizeLogoRef(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 300) return null;
+  if (isUnsafeScheme(trimmed)) return null;
+  if (
+    trimmed === 'session-memory' ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://') ||
+    /^[a-z0-9_-]+:[a-zA-Z0-9._/-]+$/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return null;
 }
 
 function safeGetStorage(key: string): string | null {
@@ -96,12 +136,14 @@ export function loadGymSettings(): GymSettings {
       parsed.cuotaEstandar >= 0
         ? parsed.cuotaEstandar
         : DEFAULT_CUOTA_ESTANDAR;
-    const rawLogo =
-      typeof parsed.logoUrl === 'string' && parsed.logoUrl.trim().length > 0
-        ? parsed.logoUrl.trim()
-        : null;
-    // Never load or keep data: URI strings from localStorage
-    const logoUrl = rawLogo && !isDataUri(rawLogo) ? rawLogo : null;
+
+    const sanitizedLogo = sanitizeLogoRef(parsed.logoUrl);
+    // If previous session stored 'session-memory' and page reloaded, reset to default null
+    const logoUrl =
+      sanitizedLogo === 'session-memory' && !memorySessionGymLogo
+        ? null
+        : sanitizedLogo;
+
     return { gymName, cuotaEstandar: cuota, logoUrl };
   } catch {
     return {
@@ -129,14 +171,12 @@ export function saveGymSettings(settings: GymSettings): GymSettings {
     // Keep base64 logo strictly in session memory; store only lightweight reference in localStorage
     memorySessionGymLogo = settings.logoUrl;
     persistedLogoUrl = 'session-memory';
-  } else if (settings.logoUrl && settings.logoUrl.trim().length > 0) {
-    if (settings.logoUrl !== 'session-memory') {
+  } else {
+    const safeRef = sanitizeLogoRef(settings.logoUrl);
+    if (safeRef !== 'session-memory') {
       memorySessionGymLogo = null;
     }
-    persistedLogoUrl = settings.logoUrl.trim().slice(0, 300);
-  } else {
-    memorySessionGymLogo = null;
-    persistedLogoUrl = null;
+    persistedLogoUrl = safeRef;
   }
 
   const normalized: GymSettings = {
@@ -148,15 +188,45 @@ export function saveGymSettings(settings: GymSettings): GymSettings {
   return normalized;
 }
 
+function toLightweightSocio(s: Socio): Socio {
+  const safeFoto = isDataUri(s.foto_url)
+    ? 'session-memory'
+    : isSafeLightweightRef(s.foto_url)
+    ? s.foto_url.trim()
+    : null;
+
+  const safeFicha = isDataUri(s.ficha_url)
+    ? null
+    : isSafeLightweightRef(s.ficha_url)
+    ? s.ficha_url.trim()
+    : null;
+
+  return {
+    id: s.id,
+    nombre: s.nombre,
+    telefono: s.telefono,
+    fecha_vencimiento: s.fecha_vencimiento,
+    qr_token: s.qr_token,
+    ficha_url: safeFicha,
+    foto_url: safeFoto,
+    created_at: s.created_at,
+  };
+}
+
 export function saveCachedSocios(socios: Socio[]): void {
   cleanupLegacyBase64Storage();
-  // Strip any accidental base64 strings before saving lightweight structured records
-  const lightweight = socios.map((s) => ({
-    ...s,
-    foto_url: isDataUri(s.foto_url) ? 'session-memory' : s.foto_url ?? null,
-    ficha_url: isDataUri(s.ficha_url) ? null : s.ficha_url ?? null,
-  }));
+  // Strip any accidental base64 strings or oversized refs before saving lightweight structured records
+  const lightweight = socios.map(toLightweightSocio);
   safeSetStorage(SOCIOS_CACHE_KEY, JSON.stringify(lightweight));
+}
+
+export function upsertCachedSocio(socio: Socio): void {
+  const current = loadCachedSocios();
+  const exists = current.some((s) => s.id === socio.id);
+  const next = exists
+    ? current.map((s) => (s.id === socio.id ? socio : s))
+    : [socio, ...current];
+  saveCachedSocios(next);
 }
 
 export function loadCachedSocios(): Socio[] {
@@ -165,14 +235,27 @@ export function loadCachedSocios(): Socio[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as Socio[]) : [];
+    return Array.isArray(parsed) ? (parsed as Socio[]).map(toLightweightSocio) : [];
   } catch {
     return [];
   }
 }
 
 export function saveCachedPagos(pagos: Pago[]): void {
-  safeSetStorage(PAGOS_CACHE_KEY, JSON.stringify(pagos.slice(0, 400)));
+  const compact = pagos.slice(0, 400).map((p) => ({
+    id: p.id,
+    socio_id: p.socio_id,
+    monto: Number(p.monto) || 0,
+    metodo: p.metodo,
+    fecha_pago: p.fecha_pago,
+  }));
+  safeSetStorage(PAGOS_CACHE_KEY, JSON.stringify(compact));
+}
+
+export function upsertCachedPago(pago: Pago): void {
+  const current = loadCachedPagos();
+  const next = [pago, ...current.filter((p) => p.id !== pago.id)];
+  saveCachedPagos(next);
 }
 
 export function loadCachedPagos(): Pago[] {
@@ -188,7 +271,16 @@ export function loadCachedPagos(): Pago[] {
 
 export function saveCachedAccesos(accesos: Acceso[]): void {
   // Keep latest 150 recent check-ins in lightweight local backup cache
-  safeSetStorage(ACCESOS_CACHE_KEY, JSON.stringify(accesos.slice(0, 150)));
+  const compact = accesos.slice(0, 150).map((a) => ({
+    id: a.id,
+    socio_id: a.socio_id,
+    socio_nombre: a.socio_nombre,
+    qr_token: a.qr_token,
+    permitido: Boolean(a.permitido),
+    motivo: a.motivo,
+    fecha_acceso: a.fecha_acceso,
+  }));
+  safeSetStorage(ACCESOS_CACHE_KEY, JSON.stringify(compact));
 }
 
 export function loadCachedAccesos(): Acceso[] {

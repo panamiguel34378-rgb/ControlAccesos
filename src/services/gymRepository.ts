@@ -31,6 +31,8 @@ import {
   saveCachedSocioPhoto,
   saveCachedSocios,
   setSessionGymLogo,
+  upsertCachedPago,
+  upsertCachedSocio,
 } from './localCache';
 import { isSupabaseConfigured, supabase } from './supabaseClient';
 
@@ -38,6 +40,37 @@ const DEMO_SESSION_KEY = 'nitrix_demo_session';
 const FICHAS_BUCKET = 'fichas-medicas';
 const FOTOS_BUCKET = 'fotos-socios';
 const SIGNED_URL_TTL_SECONDS = 60;
+const NETWORK_TIMEOUT_MS = 10_000;
+const DOOR_FAST_TIMEOUT_MS = 3_500;
+
+// Synchronous in-flight locks to prevent duplicate charges/inserts from double-clicks
+const createInFlightKeys = new Set<string>();
+const renewInFlightIds = new Set<string>();
+
+function withTimeout<T>(
+  promise: PromiseLike<T>,
+  ms: number,
+  timeoutMessage = 'Tiempo de espera agotado al conectar con Supabase.'
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, ms);
+    Promise.resolve(promise)
+      .then((val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+function isValidMetodoPago(metodo: unknown): metodo is MetodoPago {
+  return metodo === 'Efectivo' || metodo === 'Transferencia';
+}
 
 // In-memory store initialized lazily for fallback mode
 let memoryStore: {
@@ -177,11 +210,23 @@ export async function fetchGymDashboardData(): Promise<{
       const pagosSince = (startOfMonth < days30Ago ? startOfMonth : days30Ago).toISOString();
       const accesosSince = new Date(Date.now() - 14 * 86400000).toISOString();
 
-      const [sociosRes, pagosRes, accesosRes] = await Promise.all([
-        supabase.from('socios').select('*').order('created_at', { ascending: false }),
-        supabase.from('pagos').select('*').gte('fecha_pago', pagosSince).order('fecha_pago', { ascending: false }),
-        supabase.from('accesos').select('*').gte('fecha_acceso', accesosSince).order('fecha_acceso', { ascending: false }),
-      ]);
+      const [sociosRes, pagosRes, accesosRes] = await withTimeout(
+        Promise.all([
+          supabase.from('socios').select('*').order('created_at', { ascending: false }),
+          supabase
+            .from('pagos')
+            .select('*')
+            .gte('fecha_pago', pagosSince)
+            .order('fecha_pago', { ascending: false }),
+          supabase
+            .from('accesos')
+            .select('*')
+            .gte('fecha_acceso', accesosSince)
+            .order('fecha_acceso', { ascending: false }),
+        ]),
+        NETWORK_TIMEOUT_MS,
+        'La conexión con Supabase tardó demasiado. Verificá tu internet e intentá nuevamente.'
+      );
 
       if (sociosRes.error) throw new Error(sociosRes.error.message);
       if (pagosRes.error) throw new Error(pagosRes.error.message);
@@ -303,7 +348,10 @@ export async function createSocioWithPayment(input: {
     shouldChargeToday &&
     (!Number.isFinite(input.monto) || input.monto < 0 || input.monto > 10_000_000)
   ) {
-    throw new Error('El monto ingresado está fuera de rango.');
+    throw new Error('El monto ingresado debe ser mayor o igual a 0.');
+  }
+  if (shouldChargeToday && !isValidMetodoPago(input.metodo)) {
+    throw new Error('Seleccioná un método de pago válido (Efectivo o Transferencia).');
   }
 
   const today = getTodayISO();
@@ -312,159 +360,204 @@ export async function createSocioWithPayment(input: {
     throw new Error('La fecha de vencimiento ingresada no es válida.');
   }
   const fechaVencimiento = requestedVenc || addDaysISO(today, 30);
-  const qrToken = generateToken();
-  const nowISO = new Date().toISOString();
+  const cleanMonto = shouldChargeToday ? Math.round(input.monto * 100) / 100 : 0;
 
-  if (isSupabaseConfigured && supabase) {
-    const { data: socioData, error: socioError } = await supabase
-      .from('socios')
-      .insert({
-        nombre: cleanNombre,
-        telefono: cleanTelefono,
-        fecha_vencimiento: fechaVencimiento,
-        qr_token: qrToken,
-      })
-      .select()
-      .single();
+  const lockKey = `${cleanNombre.toLowerCase()}::${cleanTelefono}`;
+  if (createInFlightKeys.has(lockKey)) {
+    throw new Error('Ya se está registrando este socio. Esperá un instante.');
+  }
+  createInFlightKeys.add(lockKey);
 
-    if (socioError || !socioData) {
-      throw new Error(socioError?.message || 'Error al crear socio');
-    }
+  try {
+    const qrToken = generateToken();
+    const nowISO = new Date().toISOString();
 
-    let createdSocio = socioData as Socio;
+    if (isSupabaseConfigured && supabase) {
+      const { data: socioData, error: socioError } = await withTimeout(
+        supabase
+          .from('socios')
+          .insert({
+            nombre: cleanNombre,
+            telefono: cleanTelefono,
+            fecha_vencimiento: fechaVencimiento,
+            qr_token: qrToken,
+          })
+          .select()
+          .single(),
+        NETWORK_TIMEOUT_MS
+      );
 
-    // Upload member identity photo without blocking registration if Storage/DB column fails
-    if (input.fotoDataUrl) {
-      saveCachedSocioPhoto(createdSocio.id, createdSocio.qr_token, input.fotoDataUrl);
-    }
-    if (input.fotoBlob) {
-      const storageRef = await tryUploadSocioPhotoToStorage(createdSocio.id, input.fotoBlob);
-      if (storageRef) {
-        try {
-          const { data: updatedPhotoSocio } = await supabase
-            .from('socios')
-            .update({ foto_url: storageRef })
-            .eq('id', createdSocio.id)
-            .select()
-            .single();
-          if (updatedPhotoSocio) {
-            createdSocio = updatedPhotoSocio as Socio;
-          } else {
-            createdSocio = { ...createdSocio, foto_url: storageRef };
+      if (socioError || !socioData) {
+        throw new Error(socioError?.message || 'Error al crear socio');
+      }
+
+      let createdSocio = socioData as Socio;
+
+      // Upload member identity photo without blocking registration if Storage/DB column fails
+      if (input.fotoDataUrl) {
+        saveCachedSocioPhoto(createdSocio.id, createdSocio.qr_token, input.fotoDataUrl);
+      }
+      if (input.fotoBlob) {
+        const storageRef = await tryUploadSocioPhotoToStorage(createdSocio.id, input.fotoBlob);
+        if (storageRef) {
+          try {
+            const { data: updatedPhotoSocio } = await withTimeout(
+              supabase
+                .from('socios')
+                .update({ foto_url: storageRef })
+                .eq('id', createdSocio.id)
+                .select()
+                .single(),
+              NETWORK_TIMEOUT_MS
+            );
+            if (updatedPhotoSocio) {
+              createdSocio = updatedPhotoSocio as Socio;
+            } else {
+              createdSocio = { ...createdSocio, foto_url: storageRef };
+            }
+          } catch {
+            createdSocio = { ...createdSocio, foto_url: 'session-memory' };
           }
-        } catch {
+        } else if (input.fotoDataUrl) {
           createdSocio = { ...createdSocio, foto_url: 'session-memory' };
         }
-      } else if (input.fotoDataUrl) {
-        createdSocio = { ...createdSocio, foto_url: 'session-memory' };
       }
-    }
 
-    // Optional medical waiver photo
-    if (input.fichaBlob) {
-      const storagePath = `${createdSocio.id}.jpg`;
-      if (input.fichaDataUrl) {
-        saveCachedFicha(storagePath, input.fichaDataUrl);
-      }
-      try {
-        const { error: uploadError } = await supabase.storage
-          .from(FICHAS_BUCKET)
-          .upload(storagePath, input.fichaBlob, {
-            contentType: 'image/jpeg',
-            upsert: true,
-          });
-
-        if (!uploadError) {
-          const { data: updatedData } = await supabase
-            .from('socios')
-            .update({ ficha_url: storagePath })
-            .eq('id', createdSocio.id)
-            .select()
-            .single();
-          if (updatedData) {
-            createdSocio = {
-              ...(updatedData as Socio),
-              foto_url: (updatedData as Socio).foto_url || createdSocio.foto_url || null,
-            };
-          }
+      // Optional medical waiver photo
+      if (input.fichaBlob) {
+        const storagePath = `${createdSocio.id}.jpg`;
+        if (input.fichaDataUrl) {
+          saveCachedFicha(storagePath, input.fichaDataUrl);
         }
-      } catch {
-        // Fallback cache preserved
+        try {
+          const { error: uploadError } = await withTimeout(
+            supabase.storage
+              .from(FICHAS_BUCKET)
+              .upload(storagePath, input.fichaBlob, {
+                contentType: 'image/jpeg',
+                upsert: true,
+              }),
+            NETWORK_TIMEOUT_MS
+          );
+
+          if (!uploadError) {
+            const { data: updatedData } = await withTimeout(
+              supabase
+                .from('socios')
+                .update({ ficha_url: storagePath })
+                .eq('id', createdSocio.id)
+                .select()
+                .single(),
+              NETWORK_TIMEOUT_MS
+            );
+            if (updatedData) {
+              createdSocio = {
+                ...(updatedData as Socio),
+                foto_url: (updatedData as Socio).foto_url || createdSocio.foto_url || null,
+              };
+            }
+          }
+        } catch {
+          // Fallback session-memory preview preserved
+        }
       }
+
+      let createdPago: Pago | null = null;
+      if (shouldChargeToday) {
+        const { data: pagoData, error: pagoError } = await withTimeout(
+          supabase
+            .from('pagos')
+            .insert({
+              socio_id: createdSocio.id,
+              monto: cleanMonto,
+              metodo: input.metodo,
+              fecha_pago: nowISO,
+            })
+            .select()
+            .single(),
+          NETWORK_TIMEOUT_MS
+        );
+
+        if (pagoError || !pagoData) {
+          // Best-effort rollback so retrying doesn't create a duplicate member
+          let rolledBack = false;
+          try {
+            const { error: delErr } = await supabase
+              .from('socios')
+              .delete()
+              .eq('id', createdSocio.id);
+            if (!delErr) rolledBack = true;
+          } catch {
+            // RLS may block delete; handled below
+          }
+          if (!rolledBack) {
+            upsertCachedSocio(createdSocio);
+            throw new Error(
+              `El socio se creó, pero falló el registro del pago (${
+                pagoError?.message || 'error de red'
+              }). Actualizá la lista y renová su cuota si corresponde.`
+            );
+          }
+          throw new Error(pagoError?.message || 'No se pudo registrar el pago. Intentá nuevamente.');
+        }
+        createdPago = pagoData as Pago;
+        upsertCachedPago(createdPago);
+      }
+
+      upsertCachedSocio(createdSocio);
+
+      return {
+        socio: createdSocio,
+        pago: createdPago,
+      };
     }
 
-    let createdPago: Pago | null = null;
+    const store = getMemoryStore();
+    const socioId = `socio-${generateToken()}`;
+    let fichaUrl: string | null = null;
+    let fotoUrl: string | null = null;
+
+    if (input.fichaDataUrl) {
+      fichaUrl = `${socioId}.jpg`;
+      saveCachedFicha(fichaUrl, input.fichaDataUrl);
+    }
+
+    if (input.fotoDataUrl) {
+      fotoUrl = 'session-memory';
+      saveCachedSocioPhoto(socioId, qrToken, input.fotoDataUrl);
+    }
+
+    const socio: Socio = {
+      id: socioId,
+      nombre: cleanNombre,
+      telefono: cleanTelefono,
+      fecha_vencimiento: fechaVencimiento,
+      qr_token: qrToken,
+      ficha_url: fichaUrl,
+      foto_url: fotoUrl,
+      created_at: nowISO,
+    };
+
+    let pago: Pago | null = null;
     if (shouldChargeToday) {
-      const { data: pagoData, error: pagoError } = await supabase
-        .from('pagos')
-        .insert({
-          socio_id: createdSocio.id,
-          monto: input.monto,
-          metodo: input.metodo,
-          fecha_pago: nowISO,
-        })
-        .select()
-        .single();
-
-      if (pagoError || !pagoData) {
-        throw new Error(pagoError?.message || 'Socio creado, pero falló el registro de pago');
-      }
-      createdPago = pagoData as Pago;
-      saveCachedPagos([createdPago, ...loadCachedPagos()]);
+      pago = {
+        id: `pago-${generateToken()}`,
+        socio_id: socio.id,
+        monto: cleanMonto,
+        metodo: input.metodo,
+        fecha_pago: nowISO,
+      };
+      store.pagos = [pago, ...store.pagos];
+      saveCachedPagos(store.pagos);
     }
 
-    const nextCache = [createdSocio, ...loadCachedSocios().filter((s) => s.id !== createdSocio.id)];
-    saveCachedSocios(nextCache);
+    store.socios = [socio, ...store.socios];
+    saveCachedSocios(store.socios);
 
-    return {
-      socio: createdSocio,
-      pago: createdPago,
-    };
+    return { socio, pago };
+  } finally {
+    createInFlightKeys.delete(lockKey);
   }
-
-  const store = getMemoryStore();
-  const socioId = `socio-${generateToken()}`;
-  let fichaUrl: string | null = null;
-  let fotoUrl: string | null = null;
-
-  if (input.fichaDataUrl) {
-    fichaUrl = `${socioId}.jpg`;
-    saveCachedFicha(fichaUrl, input.fichaDataUrl);
-  }
-
-  if (input.fotoDataUrl) {
-    fotoUrl = 'session-memory';
-    saveCachedSocioPhoto(socioId, qrToken, input.fotoDataUrl);
-  }
-
-  const socio: Socio = {
-    id: socioId,
-    nombre: cleanNombre,
-    telefono: cleanTelefono,
-    fecha_vencimiento: fechaVencimiento,
-    qr_token: qrToken,
-    ficha_url: fichaUrl,
-    foto_url: fotoUrl,
-    created_at: nowISO,
-  };
-
-  let pago: Pago | null = null;
-  if (shouldChargeToday) {
-    pago = {
-      id: `pago-${generateToken()}`,
-      socio_id: socio.id,
-      monto: input.monto,
-      metodo: input.metodo,
-      fecha_pago: nowISO,
-    };
-    store.pagos = [pago, ...store.pagos];
-    saveCachedPagos(store.pagos);
-  }
-
-  store.socios = [socio, ...store.socios];
-  saveCachedSocios(store.socios);
-
-  return { socio, pago };
 }
 
 export async function uploadSocioPhoto(input: {
@@ -472,29 +565,30 @@ export async function uploadSocioPhoto(input: {
   fotoBlob: Blob;
   fotoDataUrl: string;
 }): Promise<Socio> {
-  // Always persist in localStorage + memory immediately so it never blocks
+  // Always keep in session memory immediately so it never blocks
   saveCachedSocioPhoto(input.socio.id, input.socio.qr_token, input.fotoDataUrl);
 
   if (isSupabaseConfigured && supabase) {
     const storageRef = await tryUploadSocioPhotoToStorage(input.socio.id, input.fotoBlob);
     if (storageRef) {
       try {
-        const { data: updatedData } = await supabase
-          .from('socios')
-          .update({ foto_url: storageRef })
-          .eq('id', input.socio.id)
-          .select()
-          .single();
+        const { data: updatedData } = await withTimeout(
+          supabase
+            .from('socios')
+            .update({ foto_url: storageRef })
+            .eq('id', input.socio.id)
+            .select()
+            .single(),
+          NETWORK_TIMEOUT_MS
+        );
 
         if (updatedData) {
           const res = updatedData as Socio;
-          saveCachedSocios(
-            loadCachedSocios().map((s) => (s.id === res.id ? res : s))
-          );
+          upsertCachedSocio(res);
           return res;
         }
       } catch {
-        // Fallback to local-cache ref below
+        // Fallback to session-memory ref below
       }
     }
 
@@ -502,9 +596,7 @@ export async function uploadSocioPhoto(input: {
       ...input.socio,
       foto_url: storageRef || 'session-memory',
     };
-    saveCachedSocios(
-      loadCachedSocios().map((s) => (s.id === fallbackSocio.id ? fallbackSocio : s))
-    );
+    upsertCachedSocio(fallbackSocio);
     return fallbackSocio;
   }
 
@@ -635,7 +727,7 @@ export async function uploadSocioFicha(input: {
     }
 
     const res = updatedData as Socio;
-    saveCachedSocios(loadCachedSocios().map((s) => (s.id === res.id ? res : s)));
+    upsertCachedSocio(res);
     return res;
   }
 
@@ -679,7 +771,10 @@ export async function renewSocioMembership(input: {
   fechaVencimiento?: string;
 }): Promise<{ socio: Socio; pago: Pago }> {
   if (!Number.isFinite(input.monto) || input.monto < 0 || input.monto > 10_000_000) {
-    throw new Error('El monto de renovación está fuera de rango.');
+    throw new Error('El monto de renovación debe ser mayor o igual a 0.');
+  }
+  if (!isValidMetodoPago(input.metodo)) {
+    throw new Error('Seleccioná un método de pago válido (Efectivo o Transferencia).');
   }
 
   const today = getTodayISO();
@@ -690,68 +785,96 @@ export async function renewSocioMembership(input: {
     throw new Error('La nueva fecha de vencimiento ingresada no es válida.');
   }
   const newFechaVencimiento = requestedVenc || addDaysISO(baseDate, 30);
-  const nowISO = new Date().toISOString();
+  const cleanMonto = Math.round(input.monto * 100) / 100;
 
-  if (isSupabaseConfigured && supabase) {
-    const { data: socioData, error: socioError } = await supabase
-      .from('socios')
-      .update({ fecha_vencimiento: newFechaVencimiento })
-      .eq('id', input.socio.id)
-      .select()
-      .single();
-
-    if (socioError || !socioData) {
-      throw new Error(socioError?.message || 'Error al renovar cuota');
-    }
-
-    const { data: pagoData, error: pagoError } = await supabase
-      .from('pagos')
-      .insert({
-        socio_id: input.socio.id,
-        monto: input.monto,
-        metodo: input.metodo,
-        fecha_pago: nowISO,
-      })
-      .select()
-      .single();
-
-    if (pagoError || !pagoData) {
-      throw new Error(pagoError?.message || 'Vencimiento actualizado, pero falló el pago');
-    }
-
-    const updated = {
-      ...(socioData as Socio),
-      foto_url: (socioData as Socio).foto_url || input.socio.foto_url || null,
-    };
-    const savedPago = pagoData as Pago;
-    saveCachedSocios(loadCachedSocios().map((s) => (s.id === updated.id ? updated : s)));
-    saveCachedPagos([savedPago, ...loadCachedPagos()]);
-
-    return {
-      socio: updated,
-      pago: savedPago,
-    };
+  if (renewInFlightIds.has(input.socio.id)) {
+    throw new Error('Ya hay una renovación en curso para este socio.');
   }
+  renewInFlightIds.add(input.socio.id);
 
-  const store = getMemoryStore();
-  const updatedSocio: Socio = {
-    ...input.socio,
-    fecha_vencimiento: newFechaVencimiento,
-  };
-  store.socios = store.socios.map((s) => (s.id === updatedSocio.id ? updatedSocio : s));
-  saveCachedSocios(store.socios);
+  try {
+    const nowISO = new Date().toISOString();
 
-  const pago: Pago = {
-    id: `pago-${generateToken()}`,
-    socio_id: updatedSocio.id,
-    monto: input.monto,
-    metodo: input.metodo,
-    fecha_pago: nowISO,
-  };
-  store.pagos = [pago, ...store.pagos];
-  saveCachedPagos(store.pagos);
+    if (isSupabaseConfigured && supabase) {
+      const { data: socioData, error: socioError } = await withTimeout(
+        supabase
+          .from('socios')
+          .update({ fecha_vencimiento: newFechaVencimiento })
+          .eq('id', input.socio.id)
+          .select()
+          .single(),
+        NETWORK_TIMEOUT_MS
+      );
 
-  return { socio: updatedSocio, pago };
+      if (socioError || !socioData) {
+        throw new Error(socioError?.message || 'Error al renovar cuota');
+      }
+
+      const { data: pagoData, error: pagoError } = await withTimeout(
+        supabase
+          .from('pagos')
+          .insert({
+            socio_id: input.socio.id,
+            monto: cleanMonto,
+            metodo: input.metodo,
+            fecha_pago: nowISO,
+          })
+          .select()
+          .single(),
+        NETWORK_TIMEOUT_MS
+      );
+
+      if (pagoError || !pagoData) {
+        // Best-effort revert of expiration date if payment insert failed
+        try {
+          await supabase
+            .from('socios')
+            .update({ fecha_vencimiento: input.socio.fecha_vencimiento })
+            .eq('id', input.socio.id);
+        } catch {
+          // ignore revert failure
+        }
+        throw new Error(
+          pagoError?.message || 'No se pudo registrar el cobro de la renovación. Intentá nuevamente.'
+        );
+      }
+
+      const updated = {
+        ...(socioData as Socio),
+        foto_url: (socioData as Socio).foto_url || input.socio.foto_url || null,
+      };
+      const savedPago = pagoData as Pago;
+      upsertCachedSocio(updated);
+      upsertCachedPago(savedPago);
+
+      return {
+        socio: updated,
+        pago: savedPago,
+      };
+    }
+
+    const store = getMemoryStore();
+    const updatedSocio: Socio = {
+      ...input.socio,
+      fecha_vencimiento: newFechaVencimiento,
+    };
+    store.socios = store.socios.map((s) => (s.id === updatedSocio.id ? updatedSocio : s));
+    saveCachedSocios(store.socios);
+
+    const pago: Pago = {
+      id: `pago-${generateToken()}`,
+      socio_id: updatedSocio.id,
+      monto: cleanMonto,
+      metodo: input.metodo,
+      fecha_pago: nowISO,
+    };
+    store.pagos = [pago, ...store.pagos];
+    saveCachedPagos(store.pagos);
+
+    return { socio: updatedSocio, pago };
+  } finally {
+    renewInFlightIds.delete(input.socio.id);
+  }
 }
 
 export interface TotemCheckOutcome {
@@ -797,13 +920,17 @@ export async function evaluateTotemScan(
 
   if (!matchedSocio && isSupabaseConfigured && supabase) {
     try {
-      const { data } = await supabase
-        .from('socios')
-        .select('*')
-        .eq('qr_token', cleanToken)
-        .maybeSingle();
+      const { data } = await withTimeout(
+        supabase
+          .from('socios')
+          .select('*')
+          .eq('qr_token', cleanToken)
+          .maybeSingle(),
+        DOOR_FAST_TIMEOUT_MS
+      );
       if (data) {
         matchedSocio = data as Socio;
+        upsertCachedSocio(matchedSocio);
       }
     } catch {
       // Offline / network error gracefully stays on local backup
@@ -829,6 +956,29 @@ export async function evaluateTotemScan(
       motivo,
       acceso,
     };
+  }
+
+  // If cached record looks expired, do a quick freshness check on Supabase in case renewed at another terminal
+  if (matchedSocio.fecha_vencimiento < today && isSupabaseConfigured && supabase) {
+    try {
+      const { data: freshSocio } = await withTimeout(
+        supabase
+          .from('socios')
+          .select('*')
+          .eq('id', matchedSocio.id)
+          .maybeSingle(),
+        DOOR_FAST_TIMEOUT_MS
+      );
+      if (freshSocio) {
+        matchedSocio = {
+          ...(freshSocio as Socio),
+          foto_url: (freshSocio as Socio).foto_url || matchedSocio.foto_url || null,
+        };
+        upsertCachedSocio(matchedSocio);
+      }
+    } catch {
+      // Keep local record when offline/timeout
+    }
   }
 
   const photoUrl = await resolveSocioPhotoUrl(matchedSocio);
@@ -872,14 +1022,17 @@ export async function evaluateTotemScan(
     try {
       const startOfDay = new Date();
       startOfDay.setHours(0, 0, 0, 0);
-      const { data } = await supabase
-        .from('accesos')
-        .select('*')
-        .eq('socio_id', matchedSocio.id)
-        .eq('permitido', true)
-        .gte('fecha_acceso', startOfDay.toISOString())
-        .order('fecha_acceso', { ascending: false })
-        .limit(5);
+      const { data } = await withTimeout(
+        supabase
+          .from('accesos')
+          .select('*')
+          .eq('socio_id', matchedSocio.id)
+          .eq('permitido', true)
+          .gte('fecha_acceso', startOfDay.toISOString())
+          .order('fecha_acceso', { ascending: false })
+          .limit(5),
+        DOOR_FAST_TIMEOUT_MS
+      );
 
       if (data && data.length > 0) {
         previousTodayEntries = data as Acceso[];
@@ -953,17 +1106,20 @@ export async function commitRescanDecision(input: {
 async function persistAcceso(payload: Omit<Acceso, 'id'>): Promise<Acceso> {
   if (isSupabaseConfigured && supabase) {
     try {
-      const { data, error } = await supabase
-        .from('accesos')
-        .insert({
-          socio_id: payload.socio_id,
-          qr_token: payload.qr_token,
-          permitido: payload.permitido,
-          motivo: payload.motivo,
-          fecha_acceso: payload.fecha_acceso,
-        })
-        .select()
-        .single();
+      const { data, error } = await withTimeout(
+        supabase
+          .from('accesos')
+          .insert({
+            socio_id: payload.socio_id,
+            qr_token: payload.qr_token,
+            permitido: payload.permitido,
+            motivo: payload.motivo,
+            fecha_acceso: payload.fecha_acceso,
+          })
+          .select()
+          .single(),
+        DOOR_FAST_TIMEOUT_MS
+      );
 
       if (!error && data) {
         const saved: Acceso = {
@@ -974,7 +1130,7 @@ async function persistAcceso(payload: Omit<Acceso, 'id'>): Promise<Acceso> {
         return saved;
       }
     } catch {
-      // Fall back to local cache so Totem never hangs on network failure
+      // Fall back to local cache so Control de Acceso never hangs on network failure
     }
   }
 
@@ -993,9 +1149,13 @@ export async function fetchPublicCarnet(token: string): Promise<CarnetPublico | 
   if (!cleanToken) return null;
 
   if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase.rpc('obtener_carnet_publico', {
-      token: cleanToken,
-    });
+    const { data, error } = await withTimeout(
+      supabase.rpc('obtener_carnet_publico', {
+        token: cleanToken,
+      }),
+      NETWORK_TIMEOUT_MS,
+      'No pudimos conectar con el servidor para validar el carnet.'
+    );
 
     if (error) {
       throw new Error(error.message);

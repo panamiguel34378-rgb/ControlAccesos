@@ -178,6 +178,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const [newFichaCompressing, setNewFichaCompressing] = useState(false);
   const [newSubmitting, setNewSubmitting] = useState(false);
   const [newError, setNewError] = useState<string | null>(null);
+  const createInFlightRef = useRef(false);
 
   // Renew Modal State
   const [renewTarget, setRenewTarget] = useState<Socio | null>(null);
@@ -186,6 +187,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const [renewFechaVencimiento, setRenewFechaVencimiento] = useState('');
   const [renewSubmitting, setRenewSubmitting] = useState(false);
   const [renewError, setRenewError] = useState<string | null>(null);
+  const renewInFlightRef = useRef(false);
 
   // Sync defaults when opening Nuevo Socio modal
   useEffect(() => {
@@ -465,6 +467,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (newSubmitting || createInFlightRef.current) return;
     setNewError(null);
     const cleanNombre = sanitizeNombre(newNombre);
     const cleanPhone = sanitizePhone(newTelefono);
@@ -490,6 +493,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       return;
     }
 
+    createInFlightRef.current = true;
     setNewSubmitting(true);
     try {
       await onCreateSocio({
@@ -516,6 +520,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     } catch (err) {
       setNewError(err instanceof Error ? err.message : 'No se pudo registrar el socio.');
     } finally {
+      createInFlightRef.current = false;
       setNewSubmitting(false);
     }
   };
@@ -531,7 +536,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
   const handleRenewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!renewTarget) return;
+    if (!renewTarget || renewSubmitting || renewInFlightRef.current) return;
     setRenewError(null);
 
     const montoNum = Number(renewMonto);
@@ -544,6 +549,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       return;
     }
 
+    renewInFlightRef.current = true;
     setRenewSubmitting(true);
     try {
       await onRenewSocio({
@@ -556,6 +562,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     } catch (err) {
       setRenewError(err instanceof Error ? err.message : 'Error al renovar cuota.');
     } finally {
+      renewInFlightRef.current = false;
       setRenewSubmitting(false);
     }
   };

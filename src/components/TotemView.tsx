@@ -112,6 +112,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
   const overlayTimerRef = useRef<number | null>(null);
   const lastScannedRef = useRef<{ token: string; ts: number }>({ token: '', ts: 0 });
   const isManualTypingRef = useRef(false);
+  const evaluatingScanRef = useRef(false);
 
   const [usbBuffer, setUsbBuffer] = useState('');
   const [manualQuery, setManualQuery] = useState('');
@@ -122,6 +123,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [overlay, setOverlay] = useState<FeedbackOverlayState | null>(null);
   const [rescanAlert, setRescanAlert] = useState<RescanAlertState | null>(null);
+  const [rescanError, setRescanError] = useState<string | null>(null);
   const [resolvingRescan, setResolvingRescan] = useState(false);
   const [usbFocused, setUsbFocused] = useState(true);
 
@@ -171,8 +173,8 @@ export const TotemView: React.FC<TotemViewProps> = ({
         return;
       }
 
-      // Pause new camera reads while an operator re-scan decision is pending
-      if (source === 'camera' && rescanAlert) {
+      // Pause all new scan evaluations while an operator re-scan decision or another scan is active
+      if (rescanAlert || evaluatingScanRef.current) {
         return;
       }
 
@@ -187,8 +189,23 @@ export const TotemView: React.FC<TotemViewProps> = ({
       lastScannedRef.current = { token: cleanToken, ts: now };
 
       setManualError(null);
+      setRescanError(null);
       unlockAudio();
-      const result = await onEvaluateScan(cleanToken);
+      evaluatingScanRef.current = true;
+
+      let result: TotemCheckOutcome;
+      try {
+        result = await onEvaluateScan(cleanToken);
+      } catch (err) {
+        setManualError(
+          err instanceof Error
+            ? err.message
+            : 'No se pudo validar el acceso. Intentá nuevamente.'
+        );
+        return;
+      } finally {
+        evaluatingScanRef.current = false;
+      }
 
       if (result.kind === 'invalid_token') {
         setManualError(result.motivo);
@@ -255,6 +272,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
   const handleRescanDecision = async (allow: boolean) => {
     if (!rescanAlert || resolvingRescan) return;
     setResolvingRescan(true);
+    setRescanError(null);
     const current = rescanAlert;
     try {
       await onCommitRescan(current.socio, allow);
@@ -288,6 +306,12 @@ export const TotemView: React.FC<TotemViewProps> = ({
           2800
         );
       }
+    } catch (err) {
+      setRescanError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo registrar la decisión. Intentá nuevamente.'
+      );
     } finally {
       setResolvingRescan(false);
     }
@@ -421,6 +445,12 @@ export const TotemView: React.FC<TotemViewProps> = ({
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmed = manualQuery.trim();
+    if (!trimmed) {
+      setManualError('Ingresá un nombre, teléfono o token QR.');
+      return;
+    }
+
     if (manualMatches.length === 1) {
       const target = manualMatches[0];
       setManualQuery('');
@@ -430,8 +460,17 @@ export const TotemView: React.FC<TotemViewProps> = ({
       return;
     }
 
-    const cleaned = sanitizeQrToken(manualQuery);
-    if (cleaned) {
+    if (manualMatches.length > 1) {
+      setManualError('Hay varios socios coincidentes. Seleccioná uno de la lista.');
+      return;
+    }
+
+    const cleaned = sanitizeQrToken(trimmed);
+    const looksLikeQrToken =
+      Boolean(cleaned) &&
+      (trimmed.includes('/carnet/') || /\d|[-_.]/.test(cleaned) || cleaned.length >= 10);
+
+    if (looksLikeQrToken) {
       setManualError(null);
       setManualQuery('');
       isManualTypingRef.current = false;
@@ -440,7 +479,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
       return;
     }
 
-    setManualError('Seleccioná un socio de la lista o ingresá un token QR válido.');
+    setManualError('No se encontró ningún socio coincidente. Verificá el nombre o pegá el token QR.');
   };
 
   const handlePickManualSocio = (socio: Socio) => {
@@ -830,6 +869,12 @@ export const TotemView: React.FC<TotemViewProps> = ({
             <p className="mt-2 max-w-md text-xs text-zinc-400">
               Verificá visualmente la identidad del socio antes de habilitar un segundo ingreso en el día.
             </p>
+
+            {rescanError && (
+              <p role="alert" className="mt-3 text-xs font-medium text-red-400">
+                {rescanError}
+              </p>
+            )}
 
             <div className="mt-6 grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
               <button
