@@ -8,6 +8,9 @@ create table if not exists public.socios (
   id uuid primary key default gen_random_uuid(),
   nombre text not null,
   telefono text not null,
+  dni text,
+  contacto_emergencia_nombre text,
+  contacto_emergencia_telefono text,
   fecha_vencimiento date not null,
   qr_token text unique not null default replace(gen_random_uuid()::text, '-', ''),
   ficha_url text,
@@ -19,6 +22,9 @@ create table if not exists public.socios (
   created_at timestamptz not null default now()
 );
 
+alter table public.socios add column if not exists dni text;
+alter table public.socios add column if not exists contacto_emergencia_nombre text;
+alter table public.socios add column if not exists contacto_emergencia_telefono text;
 alter table public.socios add column if not exists ficha_url text;
 alter table public.socios add column if not exists foto_url text;
 alter table public.socios add column if not exists acepta_promociones boolean not null default true;
@@ -28,6 +34,9 @@ alter table public.socios add column if not exists updated_at timestamptz;
 
 create index if not exists idx_socios_qr_token on public.socios (qr_token);
 create index if not exists idx_socios_fecha_vencimiento on public.socios (fecha_vencimiento);
+create unique index if not exists idx_socios_dni_unique
+  on public.socios (dni)
+  where dni is not null and btrim(dni) <> '';
 
 -- 2. Tabla de Pagos (Caja Diaria)
 create table if not exists public.pagos (

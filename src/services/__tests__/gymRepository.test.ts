@@ -951,4 +951,273 @@ describe('gymRepository — reglas de negocio, control de acceso y resiliencia',
       ]);
     });
   });
+
+  describe('6. Ficha de Socio (DNI y Emergencia), Anti-Duplicados y Recuperación ante Microcortes', () => {
+    it('normaliza DNI, formatea contacto de emergencia (tel y WhatsApp) y detecta duplicados/homónimos', async () => {
+      const repo = await import('../gymRepository');
+
+      expect(repo.normalizeDni('34.567.890')).toBe('34567890');
+      expect(repo.normalizeDni('  12-345.678  ')).toBe('12345678');
+      expect(repo.normalizeDni('   ')).toBeNull();
+      expect(repo.normalizeDni(null)).toBeNull();
+
+      const emergency = repo.formatEmergencyContact({
+        contacto_emergencia_nombre: '  María - Madre  ',
+        contacto_emergencia_telefono: '11 5555-4444',
+      });
+      expect(emergency).toEqual({
+        hasContact: true,
+        nombre: 'María - Madre',
+        telefono: '1155554444',
+        label: 'María - Madre · 1155554444',
+        telHref: 'tel:1155554444',
+        whatsappHref: 'https://wa.me/5491155554444',
+      });
+
+      const emptyEmergency = repo.formatEmergencyContact({});
+      expect(emptyEmergency.hasContact).toBe(false);
+      expect(emptyEmergency.telHref).toBeNull();
+
+      const existing: Socio[] = [
+        {
+          id: 's1',
+          nombre: 'Lucas Fernández',
+          telefono: '5491144556677',
+          dni: '34567890',
+          fecha_vencimiento: getTodayISO(),
+          qr_token: 'tok-s1',
+          created_at: '2026-11-01T10:00:00.000Z',
+        },
+      ];
+
+      expect(
+        repo.findDuplicateSocio({ dni: '34.567.890', nombre: 'Otro' }, existing)?.reason
+      ).toBe('dni');
+      expect(
+        repo.findDuplicateSocio({ dni: '34567890', excludeId: 's1' }, existing)
+      ).toBeNull();
+      expect(
+        repo.findDuplicateSocio(
+          { nombre: '  lucas   fernandez ', telefono: '+54 9 11 4455-6677', dni: null },
+          existing
+        )?.reason
+      ).toBe('homonimo');
+      // Distinct DNI suppresses homonym block
+      expect(
+        repo.findDuplicateSocio(
+          { nombre: 'Lucas Fernández', telefono: '5491144556677', dni: '40111222' },
+          existing
+        )
+      ).toBeNull();
+    });
+
+    it('permite buscar socios en Control de Acceso por DNI', async () => {
+      const repo = await import('../gymRepository');
+      const socios: Socio[] = [
+        {
+          id: 's-dni-1',
+          nombre: 'Camila Rodríguez',
+          telefono: '5491155551111',
+          dni: '38901234',
+          fecha_vencimiento: getTodayISO(),
+          qr_token: 'tok-camila',
+          created_at: '2026-11-01T10:00:00.000Z',
+        },
+      ];
+
+      const matches = repo.findManualSocioMatches('38.901.234', socios);
+      expect(matches).toHaveLength(1);
+      expect(matches[0].id).toBe('s-dni-1');
+
+      const resolution = repo.resolveManualAccessInput('38901234', socios);
+      expect(resolution.kind).toBe('single_match');
+      if (resolution.kind === 'single_match') {
+        expect(resolution.token).toBe('tok-camila');
+      }
+    });
+
+    it('bloquea alta o edición con DNI duplicado y exige confirmación explícita para homónimos sin DNI', async () => {
+      const repo = await import('../gymRepository');
+      const today = getTodayISO();
+
+      const { socio: first } = await repo.createSocioWithPayment({
+        nombre: 'Mateo Benítez',
+        telefono: '5491166778899',
+        dni: '36.111.222',
+        contactoEmergenciaNombre: 'Laura - Esposa',
+        contactoEmergenciaTelefono: '11 4444-3333',
+        monto: 31000,
+        metodo: 'Efectivo',
+        fechaVencimiento: addDaysISO(today, 30),
+        registrarPagoHoy: true,
+      });
+
+      expect(first.dni).toBe('36111222');
+      expect(first.contacto_emergencia_nombre).toBe('Laura - Esposa');
+      expect(first.contacto_emergencia_telefono).toBe('1144443333');
+
+      // Duplicate normalized DNI blocked
+      await expect(
+        repo.createSocioWithPayment({
+          nombre: 'Otra Persona',
+          telefono: '5491199990000',
+          dni: '36 111 222',
+          monto: 31000,
+          metodo: 'Efectivo',
+        })
+      ).rejects.toThrow('36111222');
+
+      // Homonym without DNI throws PossibleDuplicateError until confirmed
+      await expect(
+        repo.createSocioWithPayment({
+          nombre: 'Mateo Benitez',
+          telefono: '+54 9 11 6677-8899',
+          monto: 31000,
+          metodo: 'Efectivo',
+          registrarPagoHoy: false,
+        })
+      ).rejects.toBeInstanceOf(repo.PossibleDuplicateError);
+
+      // With confirmHomonymDuplicate: true it succeeds
+      const homonym = await repo.createSocioWithPayment({
+        nombre: 'Mateo Benitez',
+        telefono: '5491166778899',
+        monto: 0,
+        metodo: 'Efectivo',
+        registrarPagoHoy: false,
+        confirmHomonymDuplicate: true,
+      });
+      expect(homonym.socio.id).not.toBe(first.id);
+
+      // Updating homonym to use first's DNI is blocked
+      await expect(
+        repo.updateSocio({
+          socio: homonym.socio,
+          nombre: homonym.socio.nombre,
+          telefono: homonym.socio.telefono,
+          dni: '36.111.222',
+          fechaVencimiento: homonym.socio.fecha_vencimiento,
+          aceptaPromociones: true,
+        })
+      ).rejects.toThrow('36111222');
+    });
+
+    it('traduce el error 23505 de PostgreSQL y recupera altas si hubo microcorte de red tras guardar en servidor', async () => {
+      const repo = await import('../gymRepository');
+      const localCache = await import('../localCache');
+      const today = getTodayISO();
+
+      // Case 1: PostgreSQL 23505 unique violation -> friendly message
+      supabaseMockState.isSupabaseConfigured = true;
+      supabaseMockState.supabase = {
+        from: (table: string) => {
+          if (table === 'socios') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  limit: async () => ({ data: [], error: null }),
+                }),
+              }),
+              insert: () => ({
+                select: () => ({
+                  single: async () => ({
+                    data: null,
+                    error: {
+                      code: '23505',
+                      message: 'duplicate key value violates unique constraint "idx_socios_dni_unique"',
+                    },
+                  }),
+                }),
+              }),
+            };
+          }
+          return {};
+        },
+      };
+
+      await expect(
+        repo.createSocioWithPayment({
+          nombre: 'Race Condition',
+          telefono: '5491122334455',
+          dni: '40555666',
+          monto: 31000,
+          metodo: 'Efectivo',
+          registrarPagoHoy: false,
+        })
+      ).rejects.toThrow('Ya existe un socio registrado con ese DNI');
+
+      // Case 2: Micro-cut ("Failed to fetch") AFTER server persisted the socio -> recovers without duplicate error
+      let persistedSocioOnServer: Socio | null = null;
+      let insertCount = 0;
+
+      supabaseMockState.supabase = {
+        from: (table: string) => {
+          if (table === 'socios') {
+            return {
+              select: () => ({
+                eq: (col: string, val: string) => ({
+                  limit: async () => ({
+                    data:
+                      col === 'dni' && persistedSocioOnServer?.dni === val
+                        ? [persistedSocioOnServer]
+                        : [],
+                    error: null,
+                  }),
+                  maybeSingle: async () => ({
+                    data:
+                      persistedSocioOnServer &&
+                      ((col === 'qr_token' && persistedSocioOnServer.qr_token === val) ||
+                        (col === 'dni' && persistedSocioOnServer.dni === val))
+                        ? persistedSocioOnServer
+                        : null,
+                    error: null,
+                  }),
+                }),
+              }),
+              insert: (payload: Record<string, unknown>) => ({
+                select: () => ({
+                  single: async () => {
+                    insertCount++;
+                    persistedSocioOnServer = {
+                      id: 'soc-recovered-1',
+                      nombre: String(payload.nombre),
+                      telefono: String(payload.telefono),
+                      dni: (payload.dni as string) ?? null,
+                      contacto_emergencia_nombre:
+                        (payload.contacto_emergencia_nombre as string) ?? null,
+                      contacto_emergencia_telefono:
+                        (payload.contacto_emergencia_telefono as string) ?? null,
+                      fecha_vencimiento: String(payload.fecha_vencimiento),
+                      qr_token: String(payload.qr_token),
+                      created_at: new Date().toISOString(),
+                    };
+                    throw new Error('Failed to fetch');
+                  },
+                }),
+              }),
+            };
+          }
+          return {};
+        },
+      };
+
+      const recoveredRes = await repo.createSocioWithPayment({
+        nombre: 'Sofía Microcorte',
+        telefono: '5491133445566',
+        dni: '39.888.777',
+        contactoEmergenciaNombre: 'Carlos - Padre',
+        contactoEmergenciaTelefono: '11 5555-8888',
+        monto: 31000,
+        metodo: 'Efectivo',
+        fechaVencimiento: addDaysISO(today, 30),
+        registrarPagoHoy: false,
+      });
+
+      expect(insertCount).toBe(1);
+      expect(recoveredRes.recoveredFromTimeout).toBe(true);
+      expect(recoveredRes.socio.id).toBe('soc-recovered-1');
+      expect(recoveredRes.socio.dni).toBe('39888777');
+      expect(localCache.loadCachedSocios().some((s) => s.id === 'soc-recovered-1')).toBe(true);
+    });
+  });
 });

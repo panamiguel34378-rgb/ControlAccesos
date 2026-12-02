@@ -69,6 +69,144 @@ function isMissingTraceColumnError(message?: string | null): boolean {
   return /creado_por|actualizado_por|updated_at|registrado_por/i.test(message);
 }
 
+function isMissingExtraSocioColumnError(message?: string | null): boolean {
+  if (!message) return false;
+  return /dni|contacto_emergencia_nombre|contacto_emergencia_telefono/i.test(message);
+}
+
+function isUniqueDniViolationError(
+  err?: { code?: string | null; message?: string | null } | null
+): boolean {
+  if (!err) return false;
+  if (err.code === '23505') return true;
+  const msg = err.message || '';
+  return /duplicate key|unique constraint|idx_socios_dni_unique/i.test(msg);
+}
+
+function isNetworkOrTimeoutError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+      ? String((err as { message?: unknown }).message || '')
+      : String(err || '');
+  return /failed to fetch|networkerror|network request failed|load failed|tiempo de espera agotado|timeout|aborted/i.test(
+    msg
+  );
+}
+
+export function normalizeDni(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 20) : null;
+}
+
+export function sanitizeEmergencyName(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/\s+/g, ' ').trim().slice(0, 80);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export function sanitizeEmergencyPhone(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const digits = sanitizePhone(raw).slice(0, 18);
+  return digits.length > 0 ? digits : null;
+}
+
+export interface FormattedEmergencyContact {
+  hasContact: boolean;
+  nombre: string | null;
+  telefono: string | null;
+  label: string;
+  telHref: string | null;
+  whatsappHref: string | null;
+}
+
+export function formatEmergencyContact(
+  socio: Pick<Socio, 'contacto_emergencia_nombre' | 'contacto_emergencia_telefono'> | null | undefined
+): FormattedEmergencyContact {
+  const nombre = sanitizeEmergencyName(socio?.contacto_emergencia_nombre);
+  const telefono = sanitizeEmergencyPhone(socio?.contacto_emergencia_telefono);
+  const hasContact = Boolean(nombre || telefono);
+  const telHref = telefono && telefono.length >= 6 ? `tel:${telefono}` : null;
+
+  let whatsappHref: string | null = null;
+  if (telefono && telefono.length >= 8) {
+    let waDigits = telefono;
+    if (telefono.length === 10) {
+      waDigits = `549${telefono}`;
+    } else if (telefono.length === 11 && telefono.startsWith('0')) {
+      waDigits = `549${telefono.slice(1)}`;
+    }
+    whatsappHref = `https://wa.me/${waDigits}`;
+  }
+
+  const label =
+    nombre && telefono
+      ? `${nombre} · ${telefono}`
+      : nombre || telefono || 'Sin contacto de emergencia';
+
+  return {
+    hasContact,
+    nombre,
+    telefono,
+    label,
+    telHref,
+    whatsappHref,
+  };
+}
+
+export class PossibleDuplicateError extends Error {
+  readonly code = 'POSSIBLE_HOMONYM';
+  readonly existingSocio: Socio;
+
+  constructor(existingSocio: Socio, message?: string) {
+    super(
+      message ||
+        `Ya existe un socio con el mismo nombre y teléfono (${existingSocio.nombre} · ${existingSocio.telefono}). Confirmá si es otra persona para registrarlo igual.`
+    );
+    this.name = 'PossibleDuplicateError';
+    this.existingSocio = existingSocio;
+  }
+}
+
+export function findDuplicateSocio(
+  input: {
+    nombre?: string | null;
+    telefono?: string | null;
+    dni?: string | null;
+    excludeId?: string | null;
+  },
+  socios: Socio[]
+): { reason: 'dni' | 'homonimo'; socio: Socio } | null {
+  const targetDni = normalizeDni(input.dni);
+  if (targetDni) {
+    for (const s of socios) {
+      if (input.excludeId && s.id === input.excludeId) continue;
+      if (normalizeDni(s.dni) === targetDni) {
+        return { reason: 'dni', socio: s };
+      }
+    }
+    return null;
+  }
+
+  const targetName = normalizeSearchText(sanitizeNombre(input.nombre || ''));
+  const targetPhone = sanitizePhone(input.telefono || '');
+  if (!targetName || !targetPhone) return null;
+
+  for (const s of socios) {
+    if (input.excludeId && s.id === input.excludeId) continue;
+    if (
+      normalizeSearchText(s.nombre) === targetName &&
+      sanitizePhone(s.telefono) === targetPhone
+    ) {
+      return { reason: 'homonimo', socio: s };
+    }
+  }
+
+  return null;
+}
+
 export function normalizeUserRole(raw: unknown): UserRole {
   if (raw === 'admin' || raw === 'recepcion' || raw === 'accesos') {
     return raw;
@@ -530,11 +668,135 @@ async function tryUploadSocioPhotoToStorage(
   return null;
 }
 
+async function checkSupabaseDuplicateSocio(input: {
+  dni: string | null;
+  nombre: string;
+  telefono: string;
+  excludeId?: string | null;
+}): Promise<{ reason: 'dni' | 'homonimo'; socio: Socio } | null> {
+  if (!isSupabaseConfigured || !supabase || typeof supabase.from !== 'function') {
+    return null;
+  }
+
+  try {
+    const queryBuilder = supabase.from('socios');
+    if (!queryBuilder || typeof queryBuilder.select !== 'function') {
+      return null;
+    }
+
+    if (input.dni) {
+      const res = await withTimeout(
+        queryBuilder.select('*').eq('dni', input.dni).limit(5),
+        DOOR_FAST_TIMEOUT_MS
+      );
+      if (!res.error && Array.isArray(res.data)) {
+        const match = (res.data as Socio[]).find(
+          (row) => !input.excludeId || row.id !== input.excludeId
+        );
+        if (match) {
+          return { reason: 'dni', socio: match };
+        }
+      }
+      return null;
+    }
+
+    if (input.nombre && input.telefono && !input.excludeId) {
+      const res = await withTimeout(
+        queryBuilder.select('*').eq('telefono', input.telefono).limit(10),
+        DOOR_FAST_TIMEOUT_MS
+      );
+      if (!res.error && Array.isArray(res.data)) {
+        const dup = findDuplicateSocio(
+          { nombre: input.nombre, telefono: input.telefono, dni: null },
+          res.data as Socio[]
+        );
+        if (dup) return dup;
+      }
+    }
+  } catch {
+    // Non-blocking pre-check; DB unique constraint remains authoritative
+  }
+
+  return null;
+}
+
+async function recoverRecentlyCreatedSocioInSupabase(input: {
+  qrToken: string;
+  dni: string | null;
+  nombre: string;
+  telefono: string;
+}): Promise<Socio | null> {
+  if (!isSupabaseConfigured || !supabase || typeof supabase.from !== 'function') {
+    return null;
+  }
+
+  try {
+    const queryBuilder = supabase.from('socios');
+    if (!queryBuilder || typeof queryBuilder.select !== 'function') {
+      return null;
+    }
+
+    // 1. Exact qr_token generated for this attempt
+    const byToken = await withTimeout(
+      queryBuilder.select('*').eq('qr_token', input.qrToken).maybeSingle(),
+      DOOR_FAST_TIMEOUT_MS
+    );
+    if (!byToken.error && byToken.data) {
+      return byToken.data as Socio;
+    }
+
+    const thirtySecondsAgoMs = Date.now() - 30_000;
+    const thirtySecondsAgoISO = new Date(thirtySecondsAgoMs).toISOString();
+
+    // 2. Normalized DNI created within the last 30s
+    if (input.dni) {
+      const byDni = await withTimeout(
+        queryBuilder.select('*').eq('dni', input.dni).maybeSingle(),
+        DOOR_FAST_TIMEOUT_MS
+      );
+      if (!byDni.error && byDni.data) {
+        const row = byDni.data as Socio;
+        const createdMs = row.created_at ? new Date(row.created_at).getTime() : Date.now();
+        if (!Number.isFinite(createdMs) || createdMs >= thirtySecondsAgoMs) {
+          return row;
+        }
+      }
+    }
+
+    // 3. Exact nombre + telefono created within the last 30s
+    const byPhone = await withTimeout(
+      queryBuilder
+        .select('*')
+        .eq('telefono', input.telefono)
+        .gte('created_at', thirtySecondsAgoISO)
+        .order('created_at', { ascending: false })
+        .limit(5),
+      DOOR_FAST_TIMEOUT_MS
+    );
+    if (!byPhone.error && Array.isArray(byPhone.data)) {
+      const targetName = normalizeSearchText(input.nombre);
+      const hit = (byPhone.data as Socio[]).find(
+        (r) => normalizeSearchText(r.nombre) === targetName
+      );
+      if (hit) return hit;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
 export async function createSocioWithPayment(input: {
   nombre: string;
   telefono: string;
   monto: number;
   metodo: MetodoPago;
+  dni?: string | null;
+  contactoEmergenciaNombre?: string | null;
+  contactoEmergenciaTelefono?: string | null;
+  confirmHomonymDuplicate?: boolean;
+  knownSocios?: Socio[];
   fechaVencimiento?: string;
   registrarPagoHoy?: boolean;
   aceptaPromociones?: boolean;
@@ -544,13 +806,16 @@ export async function createSocioWithPayment(input: {
   fichaDataUrl?: string | null;
   fotoBlob?: Blob | null;
   fotoDataUrl?: string | null;
-}): Promise<{ socio: Socio; pago: Pago | null }> {
+}): Promise<{ socio: Socio; pago: Pago | null; recoveredFromTimeout?: boolean }> {
   if (input.rol && !canCreateOrEditSocio(input.rol)) {
     throw new Error('Tu rol actual no tiene permiso para dar de alta socios.');
   }
 
   const cleanNombre = sanitizeNombre(input.nombre);
   const cleanTelefono = sanitizePhone(input.telefono);
+  const cleanDni = normalizeDni(input.dni);
+  const cleanEmergencyName = sanitizeEmergencyName(input.contactoEmergenciaNombre);
+  const cleanEmergencyPhone = sanitizeEmergencyPhone(input.contactoEmergenciaTelefono);
   const shouldChargeToday = input.registrarPagoHoy !== false;
   const aceptaPromociones = input.aceptaPromociones !== false;
   const cleanOperador = formatOperadorName(input.operador);
@@ -560,6 +825,15 @@ export async function createSocioWithPayment(input: {
   }
   if (cleanTelefono.length < 10 || cleanTelefono.length > 15) {
     throw new Error('El teléfono debe tener entre 10 y 15 dígitos.');
+  }
+  if (cleanDni !== null && (cleanDni.length < 6 || cleanDni.length > 15)) {
+    throw new Error('El DNI debe tener entre 6 y 15 caracteres.');
+  }
+  if (
+    cleanEmergencyPhone !== null &&
+    (cleanEmergencyPhone.length < 6 || cleanEmergencyPhone.length > 15)
+  ) {
+    throw new Error('El teléfono de emergencia debe tener entre 6 y 15 dígitos.');
   }
   if (
     shouldChargeToday &&
@@ -579,13 +853,53 @@ export async function createSocioWithPayment(input: {
   const fechaVencimiento = requestedVenc || addDaysISO(today, 30);
   const cleanMonto = shouldChargeToday ? Math.round(input.monto * 100) / 100 : 0;
 
-  const lockKey = `${cleanNombre.toLowerCase()}::${cleanTelefono}`;
+  const lockKey = cleanDni
+    ? `dni::${cleanDni}`
+    : `${cleanNombre.toLowerCase()}::${cleanTelefono}`;
   if (createInFlightKeys.has(lockKey)) {
     throw new Error('Ya se está registrando este socio. Esperá un instante.');
   }
   createInFlightKeys.add(lockKey);
 
   try {
+    // Pre-validation against known state/cache and Supabase to block duplicates
+    const combinedPool = new Map<string, Socio>();
+    for (const s of loadCachedSocios()) combinedPool.set(s.id, s);
+    for (const s of input.knownSocios || []) combinedPool.set(s.id, s);
+
+    const localDup = findDuplicateSocio(
+      { nombre: cleanNombre, telefono: cleanTelefono, dni: cleanDni },
+      Array.from(combinedPool.values())
+    );
+    if (localDup) {
+      if (localDup.reason === 'dni') {
+        throw new Error(
+          `Ya existe un socio registrado con el DNI ${cleanDni} (${localDup.socio.nombre}).`
+        );
+      }
+      if (!input.confirmHomonymDuplicate) {
+        throw new PossibleDuplicateError(localDup.socio);
+      }
+    }
+
+    if (isSupabaseConfigured && supabase) {
+      const sbDup = await checkSupabaseDuplicateSocio({
+        dni: cleanDni,
+        nombre: cleanNombre,
+        telefono: cleanTelefono,
+      });
+      if (sbDup) {
+        if (sbDup.reason === 'dni') {
+          throw new Error(
+            `Ya existe un socio registrado con el DNI ${cleanDni} (${sbDup.socio.nombre}).`
+          );
+        }
+        if (!input.confirmHomonymDuplicate) {
+          throw new PossibleDuplicateError(sbDup.socio);
+        }
+      }
+    }
+
     const qrToken = generateToken();
     const nowISO = new Date().toISOString();
 
@@ -595,41 +909,84 @@ export async function createSocioWithPayment(input: {
         telefono: cleanTelefono,
         fecha_vencimiento: fechaVencimiento,
         qr_token: qrToken,
+        dni: cleanDni,
+        contacto_emergencia_nombre: cleanEmergencyName,
+        contacto_emergencia_telefono: cleanEmergencyPhone,
         acepta_promociones: aceptaPromociones,
         ...(cleanOperador ? { creado_por: cleanOperador } : {}),
       };
 
-      let insertRes = await withTimeout(
-        supabase.from('socios').insert(baseInsertPayload).select().single(),
-        NETWORK_TIMEOUT_MS
-      );
-
-      if (
-        insertRes.error &&
-        (isMissingPromosColumnError(insertRes.error.message) ||
-          isMissingTraceColumnError(insertRes.error.message))
-      ) {
-        const minimalPayload: Record<string, unknown> = {
-          nombre: cleanNombre,
-          telefono: cleanTelefono,
-          fecha_vencimiento: fechaVencimiento,
-          qr_token: qrToken,
-        };
-        if (!isMissingPromosColumnError(insertRes.error.message)) {
-          minimalPayload.acepta_promociones = aceptaPromociones;
-        }
-        insertRes = await withTimeout(
-          supabase.from('socios').insert(minimalPayload).select().single(),
+      const executeInsert = async (payload: Record<string, unknown>) =>
+        withTimeout(
+          supabase!.from('socios').insert(payload).select().single(),
           NETWORK_TIMEOUT_MS
         );
+
+      let insertRes: { data: unknown; error: { code?: string; message?: string } | null };
+      let recoveredFromTimeout = false;
+
+      try {
+        insertRes = await executeInsert(baseInsertPayload);
+
+        if (
+          insertRes.error &&
+          !isUniqueDniViolationError(insertRes.error) &&
+          (isMissingPromosColumnError(insertRes.error.message) ||
+            isMissingTraceColumnError(insertRes.error.message) ||
+            isMissingExtraSocioColumnError(insertRes.error.message))
+        ) {
+          const minimalPayload: Record<string, unknown> = {
+            nombre: cleanNombre,
+            telefono: cleanTelefono,
+            fecha_vencimiento: fechaVencimiento,
+            qr_token: qrToken,
+          };
+          if (!isMissingPromosColumnError(insertRes.error.message)) {
+            minimalPayload.acepta_promociones = aceptaPromociones;
+          }
+          if (!isMissingTraceColumnError(insertRes.error.message) && cleanOperador) {
+            minimalPayload.creado_por = cleanOperador;
+          }
+          if (!isMissingExtraSocioColumnError(insertRes.error.message)) {
+            minimalPayload.dni = cleanDni;
+            minimalPayload.contacto_emergencia_nombre = cleanEmergencyName;
+            minimalPayload.contacto_emergencia_telefono = cleanEmergencyPhone;
+          }
+          insertRes = await executeInsert(minimalPayload);
+        }
+      } catch (insertErr) {
+        if (isNetworkOrTimeoutError(insertErr)) {
+          const recovered = await recoverRecentlyCreatedSocioInSupabase({
+            qrToken,
+            dni: cleanDni,
+            nombre: cleanNombre,
+            telefono: cleanTelefono,
+          });
+          if (recovered) {
+            recoveredFromTimeout = true;
+            insertRes = { data: recovered, error: null };
+          } else {
+            throw insertErr;
+          }
+        } else {
+          throw insertErr;
+        }
       }
 
       if (insertRes.error || !insertRes.data) {
+        if (isUniqueDniViolationError(insertRes.error)) {
+          throw new Error('Ya existe un socio registrado con ese DNI.');
+        }
         throw new Error(insertRes.error?.message || 'Error al crear socio');
       }
 
       let createdSocio: Socio = {
         ...(insertRes.data as Socio),
+        dni: (insertRes.data as Socio).dni ?? cleanDni,
+        contacto_emergencia_nombre:
+          (insertRes.data as Socio).contacto_emergencia_nombre ?? cleanEmergencyName,
+        contacto_emergencia_telefono:
+          (insertRes.data as Socio).contacto_emergencia_telefono ?? cleanEmergencyPhone,
         acepta_promociones:
           typeof (insertRes.data as Socio).acepta_promociones === 'boolean'
             ? (insertRes.data as Socio).acepta_promociones
@@ -720,20 +1077,73 @@ export async function createSocioWithPayment(input: {
           ...(cleanOperador ? { registrado_por: cleanOperador } : {}),
         };
 
-        let pagoRes = await withTimeout(
-          supabase.from('pagos').insert(pagoPayload).select().single(),
-          NETWORK_TIMEOUT_MS
-        );
-
-        if (pagoRes.error && isMissingTraceColumnError(pagoRes.error.message)) {
-          const { registrado_por: _ignored, ...fallbackPagoPayload } = pagoPayload;
+        let pagoRes: { data: unknown; error: { message?: string } | null } = {
+          data: null,
+          error: null,
+        };
+        try {
           pagoRes = await withTimeout(
-            supabase.from('pagos').insert(fallbackPagoPayload).select().single(),
+            supabase.from('pagos').insert(pagoPayload).select().single(),
             NETWORK_TIMEOUT_MS
           );
+
+          if (pagoRes.error && isMissingTraceColumnError(pagoRes.error.message)) {
+            const { registrado_por: _ignored, ...fallbackPagoPayload } = pagoPayload;
+            pagoRes = await withTimeout(
+              supabase.from('pagos').insert(fallbackPagoPayload).select().single(),
+              NETWORK_TIMEOUT_MS
+            );
+          }
+        } catch (pagoErr) {
+          if (isNetworkOrTimeoutError(pagoErr)) {
+            // Check if pago already persisted before rolling back
+            try {
+              const recentSince = new Date(Date.now() - 45_000).toISOString();
+              const checkPago = await withTimeout(
+                supabase
+                  .from('pagos')
+                  .select('*')
+                  .eq('socio_id', createdSocio.id)
+                  .gte('fecha_pago', recentSince)
+                  .limit(1)
+                  .maybeSingle(),
+                DOOR_FAST_TIMEOUT_MS
+              );
+              if (!checkPago.error && checkPago.data) {
+                createdPago = {
+                  ...(checkPago.data as Pago),
+                  registrado_por: (checkPago.data as Pago).registrado_por ?? cleanOperador,
+                };
+                upsertCachedPago(createdPago);
+                upsertCachedSocio(createdSocio);
+                return {
+                  socio: createdSocio,
+                  pago: createdPago,
+                  recoveredFromTimeout: true,
+                };
+              }
+            } catch {
+              // ignore check failure and fall through to error/rollback
+            }
+          }
+          pagoRes = {
+            data: null,
+            error: {
+              message:
+                pagoErr instanceof Error ? pagoErr.message : 'Error de red al registrar pago',
+            },
+          };
         }
 
         if (pagoRes.error || !pagoRes.data) {
+          if (recoveredFromTimeout) {
+            upsertCachedSocio(createdSocio);
+            return {
+              socio: createdSocio,
+              pago: null,
+              recoveredFromTimeout: true,
+            };
+          }
           // Best-effort rollback so retrying doesn't create a duplicate member
           let rolledBack = false;
           try {
@@ -769,10 +1179,26 @@ export async function createSocioWithPayment(input: {
       return {
         socio: createdSocio,
         pago: createdPago,
+        ...(recoveredFromTimeout ? { recoveredFromTimeout: true } : {}),
       };
     }
 
     const store = getMemoryStore();
+    const storeDup = findDuplicateSocio(
+      { nombre: cleanNombre, telefono: cleanTelefono, dni: cleanDni },
+      store.socios
+    );
+    if (storeDup) {
+      if (storeDup.reason === 'dni') {
+        throw new Error(
+          `Ya existe un socio registrado con el DNI ${cleanDni} (${storeDup.socio.nombre}).`
+        );
+      }
+      if (!input.confirmHomonymDuplicate) {
+        throw new PossibleDuplicateError(storeDup.socio);
+      }
+    }
+
     const socioId = `socio-${generateToken()}`;
     let fichaUrl: string | null = null;
     let fotoUrl: string | null = null;
@@ -791,6 +1217,9 @@ export async function createSocioWithPayment(input: {
       id: socioId,
       nombre: cleanNombre,
       telefono: cleanTelefono,
+      dni: cleanDni,
+      contacto_emergencia_nombre: cleanEmergencyName,
+      contacto_emergencia_telefono: cleanEmergencyPhone,
       fecha_vencimiento: fechaVencimiento,
       qr_token: qrToken,
       ficha_url: fichaUrl,
@@ -1058,6 +1487,10 @@ export async function updateSocio(input: {
   telefono: string;
   fechaVencimiento: string;
   aceptaPromociones: boolean;
+  dni?: string | null;
+  contactoEmergenciaNombre?: string | null;
+  contactoEmergenciaTelefono?: string | null;
+  knownSocios?: Socio[];
   operador?: string | null;
   rol?: UserRole;
   fotoBlob?: Blob | null;
@@ -1073,6 +1506,9 @@ export async function updateSocio(input: {
 
   const cleanNombre = sanitizeNombre(input.nombre);
   const cleanTelefono = sanitizePhone(input.telefono);
+  const cleanDni = normalizeDni(input.dni);
+  const cleanEmergencyName = sanitizeEmergencyName(input.contactoEmergenciaNombre);
+  const cleanEmergencyPhone = sanitizeEmergencyPhone(input.contactoEmergenciaTelefono);
   const cleanVenc = input.fechaVencimiento.trim();
   const aceptaPromociones = input.aceptaPromociones !== false;
   const cleanOperador = formatOperadorName(input.operador);
@@ -1084,6 +1520,15 @@ export async function updateSocio(input: {
   if (cleanTelefono.length < 10 || cleanTelefono.length > 15) {
     throw new Error('El teléfono debe tener entre 10 y 15 dígitos.');
   }
+  if (cleanDni !== null && (cleanDni.length < 6 || cleanDni.length > 15)) {
+    throw new Error('El DNI debe tener entre 6 y 15 caracteres.');
+  }
+  if (
+    cleanEmergencyPhone !== null &&
+    (cleanEmergencyPhone.length < 6 || cleanEmergencyPhone.length > 15)
+  ) {
+    throw new Error('El teléfono de emergencia debe tener entre 6 y 15 dígitos.');
+  }
   if (!isValidISODate(cleanVenc)) {
     throw new Error('Seleccioná una fecha de vencimiento válida.');
   }
@@ -1094,6 +1539,35 @@ export async function updateSocio(input: {
   updateInFlightIds.add(input.socio.id);
 
   try {
+    if (cleanDni) {
+      const combinedPool = new Map<string, Socio>();
+      for (const s of loadCachedSocios()) combinedPool.set(s.id, s);
+      for (const s of input.knownSocios || []) combinedPool.set(s.id, s);
+      const localDup = findDuplicateSocio(
+        { dni: cleanDni, excludeId: input.socio.id },
+        Array.from(combinedPool.values())
+      );
+      if (localDup && localDup.reason === 'dni') {
+        throw new Error(
+          `Ya existe un socio registrado con el DNI ${cleanDni} (${localDup.socio.nombre}).`
+        );
+      }
+
+      if (isSupabaseConfigured && supabase) {
+        const sbDup = await checkSupabaseDuplicateSocio({
+          dni: cleanDni,
+          nombre: cleanNombre,
+          telefono: cleanTelefono,
+          excludeId: input.socio.id,
+        });
+        if (sbDup && sbDup.reason === 'dni') {
+          throw new Error(
+            `Ya existe un socio registrado con el DNI ${cleanDni} (${sbDup.socio.nombre}).`
+          );
+        }
+      }
+    }
+
     let nextFotoUrl: string | null = input.socio.foto_url ?? null;
     let nextFichaUrl: string | null = input.socio.ficha_url ?? null;
 
@@ -1141,6 +1615,9 @@ export async function updateSocio(input: {
       const patchWithAll: Record<string, unknown> = {
         nombre: cleanNombre,
         telefono: cleanTelefono,
+        dni: cleanDni,
+        contacto_emergencia_nombre: cleanEmergencyName,
+        contacto_emergencia_telefono: cleanEmergencyPhone,
         fecha_vencimiento: cleanVenc,
         foto_url: nextFotoUrl,
         ficha_url: nextFichaUrl,
@@ -1161,8 +1638,10 @@ export async function updateSocio(input: {
 
       if (
         res.error &&
+        !isUniqueDniViolationError(res.error) &&
         (isMissingPromosColumnError(res.error.message) ||
-          isMissingTraceColumnError(res.error.message))
+          isMissingTraceColumnError(res.error.message) ||
+          isMissingExtraSocioColumnError(res.error.message))
       ) {
         const fallbackPatch: Record<string, unknown> = {
           nombre: cleanNombre,
@@ -1173,6 +1652,15 @@ export async function updateSocio(input: {
         };
         if (!isMissingPromosColumnError(res.error.message)) {
           fallbackPatch.acepta_promociones = aceptaPromociones;
+        }
+        if (!isMissingTraceColumnError(res.error.message)) {
+          fallbackPatch.updated_at = nowISO;
+          if (cleanOperador) fallbackPatch.actualizado_por = cleanOperador;
+        }
+        if (!isMissingExtraSocioColumnError(res.error.message)) {
+          fallbackPatch.dni = cleanDni;
+          fallbackPatch.contacto_emergencia_nombre = cleanEmergencyName;
+          fallbackPatch.contacto_emergencia_telefono = cleanEmergencyPhone;
         }
         res = await withTimeout(
           supabase
@@ -1186,12 +1674,24 @@ export async function updateSocio(input: {
       }
 
       if (res.error || !res.data) {
+        if (isUniqueDniViolationError(res.error)) {
+          throw new Error('Ya existe un socio registrado con ese DNI.');
+        }
         throw new Error(res.error?.message || 'No se pudieron guardar los cambios del socio.');
       }
 
       const row = res.data as Socio;
       const updated: Socio = {
         ...row,
+        dni: row.dni !== undefined ? row.dni : cleanDni,
+        contacto_emergencia_nombre:
+          row.contacto_emergencia_nombre !== undefined
+            ? row.contacto_emergencia_nombre
+            : cleanEmergencyName,
+        contacto_emergencia_telefono:
+          row.contacto_emergencia_telefono !== undefined
+            ? row.contacto_emergencia_telefono
+            : cleanEmergencyPhone,
         foto_url: row.foto_url ?? nextFotoUrl,
         ficha_url: row.ficha_url ?? nextFichaUrl,
         acepta_promociones: aceptaPromociones,
@@ -1204,10 +1704,22 @@ export async function updateSocio(input: {
     }
 
     const store = getMemoryStore();
+    const storeDup = cleanDni
+      ? findDuplicateSocio({ dni: cleanDni, excludeId: input.socio.id }, store.socios)
+      : null;
+    if (storeDup && storeDup.reason === 'dni') {
+      throw new Error(
+        `Ya existe un socio registrado con el DNI ${cleanDni} (${storeDup.socio.nombre}).`
+      );
+    }
+
     const updatedSocio: Socio = {
       ...input.socio,
       nombre: cleanNombre,
       telefono: cleanTelefono,
+      dni: cleanDni,
+      contacto_emergencia_nombre: cleanEmergencyName,
+      contacto_emergencia_telefono: cleanEmergencyPhone,
       fecha_vencimiento: cleanVenc,
       foto_url: nextFotoUrl,
       ficha_url: nextFichaUrl,
@@ -1787,12 +2299,17 @@ export function findManualSocioMatches(
   if (trimmed.length < 2) return [];
   const q = normalizeSearchText(trimmed);
   const digits = sanitizePhone(trimmed);
+  const dniQuery = normalizeDni(trimmed);
   const results: Socio[] = [];
   for (const s of socios) {
     const nameHit = q ? normalizeSearchText(s.nombre).includes(q) : false;
     const phoneHit = digits.length >= 3 ? sanitizePhone(s.telefono).includes(digits) : false;
+    const dniHit =
+      dniQuery && dniQuery.length >= 3 && s.dni
+        ? (normalizeDni(s.dni) || '').includes(dniQuery)
+        : false;
     const tokenHit = q ? s.qr_token.toLowerCase().includes(q) : false;
-    if (nameHit || phoneHit || tokenHit) {
+    if (nameHit || phoneHit || dniHit || tokenHit) {
       results.push(s);
       if (results.length >= limit) break;
     }
@@ -1813,7 +2330,7 @@ export function resolveManualAccessInput(
 ): ManualAccessResolution {
   const trimmed = rawQuery.trim();
   if (!trimmed) {
-    return { kind: 'empty', error: 'Ingresá un nombre, teléfono o token QR.' };
+    return { kind: 'empty', error: 'Ingresá un nombre, DNI, teléfono o token QR.' };
   }
 
   const matches = findManualSocioMatches(trimmed, socios);
@@ -1840,7 +2357,7 @@ export function resolveManualAccessInput(
 
   return {
     kind: 'no_match',
-    error: 'No se encontró ningún socio coincidente. Verificá el nombre o pegá el token QR.',
+    error: 'No se encontró ningún socio coincidente. Verificá el nombre, DNI o pegá el token QR.',
   };
 }
 

@@ -13,6 +13,9 @@ export interface Socio {
   id: string;
   nombre: string;
   telefono: string;
+  dni?: string | null;
+  contacto_emergencia_nombre?: string | null;
+  contacto_emergencia_telefono?: string | null;
   fecha_vencimiento: string; // YYYY-MM-DD
   qr_token: string;
   ficha_url?: string | null;

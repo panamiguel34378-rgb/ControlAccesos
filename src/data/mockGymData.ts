@@ -40,14 +40,57 @@ export function createMockGymData(): {
   const featured: Array<{
     nombre: string;
     telefono: string;
+    dni: string;
+    emergenciaNombre: string;
+    emergenciaTelefono: string;
     offsetDays: number;
     token: string;
   }> = [
-    { nombre: 'Lucas Fernández', telefono: '5491155443321', offsetDays: 24, token: 'nitrix-lucas-activo' },
-    { nombre: 'Camila Rodríguez', telefono: '5491166332210', offsetDays: 2, token: 'nitrix-camila-vence' },
-    { nombre: 'Martín Acosta', telefono: '5491144778899', offsetDays: -5, token: 'nitrix-martin-vencido' },
-    { nombre: 'Sofía Pereyra', telefono: '5491133889900', offsetDays: -42, token: 'nitrix-sofia-inactiva' },
-    { nombre: 'Mateo Benítez', telefono: '5491122994455', offsetDays: 18, token: 'nitrix-mateo-activo' },
+    {
+      nombre: 'Lucas Fernández',
+      telefono: '5491155443321',
+      dni: '34567890',
+      emergenciaNombre: 'María - Madre',
+      emergenciaTelefono: '1155554444',
+      offsetDays: 24,
+      token: 'nitrix-lucas-activo',
+    },
+    {
+      nombre: 'Camila Rodríguez',
+      telefono: '5491166332210',
+      dni: '38112233',
+      emergenciaNombre: 'Jorge - Padre',
+      emergenciaTelefono: '1166778899',
+      offsetDays: 2,
+      token: 'nitrix-camila-vence',
+    },
+    {
+      nombre: 'Martín Acosta',
+      telefono: '5491144778899',
+      dni: '31998877',
+      emergenciaNombre: 'Laura - Pareja',
+      emergenciaTelefono: '1144223344',
+      offsetDays: -5,
+      token: 'nitrix-martin-vencido',
+    },
+    {
+      nombre: 'Sofía Pereyra',
+      telefono: '5491133889900',
+      dni: '40223344',
+      emergenciaNombre: 'Claudia - Hermana',
+      emergenciaTelefono: '1133990011',
+      offsetDays: -42,
+      token: 'nitrix-sofia-inactiva',
+    },
+    {
+      nombre: 'Mateo Benítez',
+      telefono: '5491122994455',
+      dni: '37445566',
+      emergenciaNombre: 'Roberto - Padre',
+      emergenciaTelefono: '1122887766',
+      offsetDays: 18,
+      token: 'nitrix-mateo-activo',
+    },
   ];
 
   featured.forEach((f, idx) => {
@@ -57,6 +100,9 @@ export function createMockGymData(): {
       id,
       nombre: f.nombre,
       telefono: f.telefono,
+      dni: f.dni,
+      contacto_emergencia_nombre: f.emergenciaNombre,
+      contacto_emergencia_telefono: f.emergenciaTelefono,
       fecha_vencimiento: addDaysISO(today, f.offsetDays),
       qr_token: f.token,
       created_at: createdAt,

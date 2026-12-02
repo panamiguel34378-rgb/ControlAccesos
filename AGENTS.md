@@ -13,6 +13,7 @@
 5. **Campañas:** Enfocar campañas únicamente en reactivación de socios inactivos por WhatsApp (sin perseguir cuotas recién vencidas por mensaje).
 6. **Respaldo legal:** Mantener accesible la Política de Privacidad (Ley N° 25.326 / AAIP, Argentina) y los Términos de Uso (`src/components/LegalModal.tsx`) desde Login y Carnet Digital.
 7. **Roles operativos y trazabilidad:** Resolver el rol desde `perfiles_usuarios` (`admin`, `recepcion`, `accesos`) con fail-safe estricto a `accesos` (solo lectura en padrón y operación de puerta). `recepcion` ve únicamente la caja del turno de hoy y no puede eliminar socios ni editar Configuración global; solo `admin` elimina socios, ve finanzas históricas/por operador y modifica Configuración. Registrar trazabilidad de operador en `socios` (`creado_por`, `actualizado_por`, `updated_at`), `pagos` (`registrado_por`) y `accesos` (`registrado_por`).
+8. **Ficha de socio (DNI y Emergencia) y anti-duplicados:** `socios` incluye los campos opcionales `dni` (normalizado sin puntos/espacios y con índice único parcial `idx_socios_dni_unique`), `contacto_emergencia_nombre` y `contacto_emergencia_telefono` visibles rápidamente en Recepción y Control de Acceso (con enlace directo `tel:` / WhatsApp). Prevenir duplicados bloqueando botones en envío, prevalidando DNI y homónimos (nombre+teléfono sin DNI requiere confirmación explícita), traduciendo errores `23505` y recuperando altas ante microcortes/timeouts de red.
 
 ## Comandos de Validación Obligatorios
 Antes de dar por cerrado un cambio o subir a producción:

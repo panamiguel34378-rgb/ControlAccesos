@@ -179,6 +179,10 @@ export default function App() {
     telefono: string;
     monto: number;
     metodo: MetodoPago;
+    dni?: string | null;
+    contactoEmergenciaNombre?: string | null;
+    contactoEmergenciaTelefono?: string | null;
+    confirmHomonymDuplicate?: boolean;
     fechaVencimiento?: string;
     registrarPagoHoy?: boolean;
     aceptaPromociones?: boolean;
@@ -186,22 +190,33 @@ export default function App() {
     fichaDataUrl?: string | null;
     fotoBlob?: Blob | null;
     fotoDataUrl?: string | null;
-  }) => {
-    const { socio, pago } = await createSocioWithPayment({
+  }): Promise<{ recoveredFromTimeout?: boolean }> => {
+    const { socio, pago, recoveredFromTimeout } = await createSocioWithPayment({
       ...input,
+      knownSocios: socios,
       operador: operatorDisplayName,
       rol: session?.rol,
     });
-    setSocios((prev) => [socio, ...prev]);
+    setSocios((prev) =>
+      prev.some((s) => s.id === socio.id)
+        ? prev.map((s) => (s.id === socio.id ? socio : s))
+        : [socio, ...prev]
+    );
     if (pago) {
-      setPagos((prev) => [pago, ...prev]);
+      setPagos((prev) =>
+        prev.some((p) => p.id === pago.id) ? prev : [pago, ...prev]
+      );
     }
+    return { recoveredFromTimeout };
   };
 
   const handleUpdateSocio = async (input: {
     socio: Socio;
     nombre: string;
     telefono: string;
+    dni?: string | null;
+    contactoEmergenciaNombre?: string | null;
+    contactoEmergenciaTelefono?: string | null;
     fechaVencimiento: string;
     aceptaPromociones: boolean;
     fotoBlob?: Blob | null;
@@ -213,6 +228,7 @@ export default function App() {
   }) => {
     const updated = await updateSocio({
       ...input,
+      knownSocios: socios,
       operador: operatorDisplayName,
       rol: session?.rol,
     });

@@ -18,6 +18,7 @@ import {
   Loader2,
   MessageCircle,
   Pencil,
+  Phone,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -37,9 +38,12 @@ import {
   canManageCobros,
   canViewFullFinances,
   computeSuggestedRenewalDate,
+  formatEmergencyContact,
   getFichaSignedUrl,
   getRenewalActiveDaysWarning,
   isSocioHistorico,
+  normalizeDni,
+  PossibleDuplicateError,
   resolveSocioPhotoUrl,
   summarizeCobrosByOperador,
 } from '../services/gymRepository';
@@ -85,6 +89,10 @@ interface ReceptionViewProps {
     telefono: string;
     monto: number;
     metodo: MetodoPago;
+    dni?: string | null;
+    contactoEmergenciaNombre?: string | null;
+    contactoEmergenciaTelefono?: string | null;
+    confirmHomonymDuplicate?: boolean;
     fechaVencimiento?: string;
     registrarPagoHoy?: boolean;
     aceptaPromociones?: boolean;
@@ -92,11 +100,14 @@ interface ReceptionViewProps {
     fichaDataUrl?: string | null;
     fotoBlob?: Blob | null;
     fotoDataUrl?: string | null;
-  }) => Promise<void>;
+  }) => Promise<{ recoveredFromTimeout?: boolean } | void>;
   onUpdateSocio: (input: {
     socio: Socio;
     nombre: string;
     telefono: string;
+    dni?: string | null;
+    contactoEmergenciaNombre?: string | null;
+    contactoEmergenciaTelefono?: string | null;
     fechaVencimiento: string;
     aceptaPromociones: boolean;
     fotoBlob?: Blob | null;
@@ -227,6 +238,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   // New Member Form State
   const [newNombre, setNewNombre] = useState('');
   const [newTelefono, setNewTelefono] = useState('54911');
+  const [newDni, setNewDni] = useState('');
+  const [newEmergencyNombre, setNewEmergencyNombre] = useState('');
+  const [newEmergencyTelefono, setNewEmergencyTelefono] = useState('');
+  const [newHomonymWarning, setNewHomonymWarning] = useState<Socio | null>(null);
+  const [newConfirmHomonym, setNewConfirmHomonym] = useState(false);
   const [newMonto, setNewMonto] = useState(String(cuotaEstandar));
   const [newMetodo, setNewMetodo] = useState<MetodoPago>('Efectivo');
   const [newFechaVencimiento, setNewFechaVencimiento] = useState(() => addDaysISO(today, 30));
@@ -254,6 +270,9 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const [editTarget, setEditTarget] = useState<Socio | null>(null);
   const [editNombre, setEditNombre] = useState('');
   const [editTelefono, setEditTelefono] = useState('');
+  const [editDni, setEditDni] = useState('');
+  const [editEmergencyNombre, setEditEmergencyNombre] = useState('');
+  const [editEmergencyTelefono, setEditEmergencyTelefono] = useState('');
   const [editFechaVencimiento, setEditFechaVencimiento] = useState('');
   const [editAceptaPromos, setEditAceptaPromos] = useState(true);
   const [editFotoPreview, setEditFotoPreview] = useState<string | null>(null);
@@ -280,6 +299,8 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       setNewFechaVencimiento(addDaysISO(getTodayISO(), 30));
       setNewRegistrarPago(true);
       setNewAceptaPromos(true);
+      setNewHomonymWarning(null);
+      setNewConfirmHomonym(false);
       setNewError(null);
     }
   }, [showNewModal, cuotaEstandar]);
@@ -487,6 +508,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   const filteredSocios = useMemo(() => {
     const q = normalizeSearchText(deferredQuery);
     const digitsQuery = sanitizePhone(deferredQuery);
+    const dniQuery = normalizeDni(deferredQuery);
 
     return socios.filter((s) => {
       const isHist = isSocioHistorico(s, today);
@@ -502,10 +524,12 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         }
       }
 
-      if (!q && !digitsQuery) return true;
+      if (!q && !digitsQuery && !dniQuery) return true;
       const nameMatch = q ? normalizeSearchText(s.nombre).includes(q) : false;
       const phoneMatch = digitsQuery ? sanitizePhone(s.telefono).includes(digitsQuery) : false;
-      return nameMatch || phoneMatch;
+      const dniMatch =
+        dniQuery && s.dni ? (normalizeDni(s.dni) || '').includes(dniQuery) : false;
+      return nameMatch || phoneMatch || dniMatch;
     });
   }, [socios, deferredQuery, statusFilter, today]);
 
@@ -564,8 +588,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
   };
 
   const handleCloseNew = () => {
+    if (newSubmitting) return;
     setNewFoto(null);
     setNewFicha(null);
+    setNewHomonymWarning(null);
+    setNewConfirmHomonym(false);
     setNewError(null);
     onCloseNewModal();
   };
@@ -576,6 +603,8 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     setNewError(null);
     const cleanNombre = sanitizeNombre(newNombre);
     const cleanPhone = sanitizePhone(newTelefono);
+    const cleanDni = normalizeDni(newDni);
+    const cleanEmergencyPhone = sanitizePhone(newEmergencyTelefono);
     const montoNum = Number(newMonto);
 
     if (cleanNombre.length < 2) {
@@ -584,6 +613,17 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     }
     if (cleanPhone.length < 10 || cleanPhone.length > 15) {
       setNewError('Ingresá un teléfono válido entre 10 y 15 dígitos (ej. 5491155443322).');
+      return;
+    }
+    if (cleanDni !== null && (cleanDni.length < 6 || cleanDni.length > 15)) {
+      setNewError('El DNI debe tener entre 6 y 15 caracteres (ej. 34567890).');
+      return;
+    }
+    if (
+      cleanEmergencyPhone.length > 0 &&
+      (cleanEmergencyPhone.length < 6 || cleanEmergencyPhone.length > 15)
+    ) {
+      setNewError('El teléfono de emergencia debe tener entre 6 y 15 dígitos.');
       return;
     }
     if (!isValidISODate(newFechaVencimiento)) {
@@ -597,15 +637,23 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       setNewError('Ingresá un monto válido entre 0 y 10.000.000.');
       return;
     }
+    if (newHomonymWarning && !newConfirmHomonym) {
+      setNewError('Confirmá que es otra persona distinta o editá el DNI antes de guardar.');
+      return;
+    }
 
     createInFlightRef.current = true;
     setNewSubmitting(true);
     try {
-      await onCreateSocio({
+      const result = await onCreateSocio({
         nombre: cleanNombre,
         telefono: cleanPhone,
         monto: newRegistrarPago ? montoNum : 0,
         metodo: newMetodo,
+        dni: cleanDni,
+        contactoEmergenciaNombre: newEmergencyNombre.trim() || null,
+        contactoEmergenciaTelefono: cleanEmergencyPhone || null,
+        confirmHomonymDuplicate: newConfirmHomonym,
         fechaVencimiento: newFechaVencimiento,
         registrarPagoHoy: newRegistrarPago,
         aceptaPromociones: newAceptaPromos,
@@ -616,6 +664,11 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       });
       setNewNombre('');
       setNewTelefono('54911');
+      setNewDni('');
+      setNewEmergencyNombre('');
+      setNewEmergencyTelefono('');
+      setNewHomonymWarning(null);
+      setNewConfirmHomonym(false);
       setNewMonto(String(cuotaEstandar));
       setNewMetodo('Efectivo');
       setNewFechaVencimiento(addDaysISO(getTodayISO(), 30));
@@ -624,8 +677,17 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
       setNewFoto(null);
       setNewFicha(null);
       onCloseNewModal();
+      if (result && result.recoveredFromTimeout) {
+        showToastMessage('Socio guardado correctamente');
+      }
     } catch (err) {
-      setNewError(err instanceof Error ? err.message : 'No se pudo registrar el socio.');
+      if (err instanceof PossibleDuplicateError) {
+        setNewHomonymWarning(err.existingSocio);
+        setNewConfirmHomonym(false);
+        setNewError(null);
+      } else {
+        setNewError(err instanceof Error ? err.message : 'No se pudo registrar el socio.');
+      }
     } finally {
       createInFlightRef.current = false;
       setNewSubmitting(false);
@@ -689,6 +751,9 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
     setEditTarget(socio);
     setEditNombre(socio.nombre);
     setEditTelefono(socio.telefono);
+    setEditDni(socio.dni || '');
+    setEditEmergencyNombre(socio.contacto_emergencia_nombre || '');
+    setEditEmergencyTelefono(socio.contacto_emergencia_telefono || '');
     setEditFechaVencimiento(socio.fecha_vencimiento);
     setEditAceptaPromos(socio.acepta_promociones !== false);
     setEditFotoNew(null);
@@ -748,12 +813,25 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
 
     const cleanNombre = sanitizeNombre(editNombre);
     const cleanPhone = sanitizePhone(editTelefono);
+    const cleanDni = normalizeDni(editDni);
+    const cleanEmergencyPhone = sanitizePhone(editEmergencyTelefono);
     if (cleanNombre.length < 2) {
       setEditError('Ingresá el nombre completo del socio (mínimo 2 caracteres).');
       return;
     }
     if (cleanPhone.length < 10 || cleanPhone.length > 15) {
       setEditError('Ingresá un teléfono válido entre 10 y 15 dígitos.');
+      return;
+    }
+    if (cleanDni !== null && (cleanDni.length < 6 || cleanDni.length > 15)) {
+      setEditError('El DNI debe tener entre 6 y 15 caracteres (ej. 34567890).');
+      return;
+    }
+    if (
+      cleanEmergencyPhone.length > 0 &&
+      (cleanEmergencyPhone.length < 6 || cleanEmergencyPhone.length > 15)
+    ) {
+      setEditError('El teléfono de emergencia debe tener entre 6 y 15 dígitos.');
       return;
     }
     if (!isValidISODate(editFechaVencimiento)) {
@@ -768,6 +846,9 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
         socio: editTarget,
         nombre: cleanNombre,
         telefono: cleanPhone,
+        dni: cleanDni,
+        contactoEmergenciaNombre: editEmergencyNombre.trim() || null,
+        contactoEmergenciaTelefono: cleanEmergencyPhone || null,
         fechaVencimiento: editFechaVencimiento,
         aceptaPromociones: editAceptaPromos,
         fotoBlob: editFotoNew?.blob || null,
@@ -1518,8 +1599,8 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               type="search"
               value={searchQuery}
               onChange={(e) => handleSearchChange(e.target.value)}
-              placeholder="Buscar socio por nombre o teléfono (54911...)"
-              aria-label="Buscar socio por nombre o teléfono"
+              placeholder="Buscar socio por nombre, DNI o teléfono (54911...)"
+              aria-label="Buscar socio por nombre, DNI o teléfono"
               className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-10 pr-4 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
             />
           </div>
@@ -1609,7 +1690,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
               No se encontraron socios con ese criterio.
             </p>
             <p className="mt-1 text-xs text-zinc-500">
-              Probá otro nombre, teléfono o cambiá el filtro de estado.
+              Probá otro nombre, DNI, teléfono o cambiá el filtro de estado.
             </p>
           </div>
         ) : (
@@ -1635,6 +1716,7 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                     const hasPhoto = Boolean(
                       socio.foto_url || loadCachedSocioPhoto(socio.id, socio.qr_token)
                     );
+                    const emergency = formatEmergencyContact(socio);
 
                     return (
                       <tr
@@ -1648,9 +1730,26 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                               readOnly={!canEdit}
                               onClick={() => handlePhotoBadgeClick(socio)}
                             />
-                            <span className="font-semibold text-zinc-100">
-                              {socio.nombre}
-                            </span>
+                            <div className="min-w-0">
+                              <span className="block font-semibold text-zinc-100">
+                                {socio.nombre}
+                              </span>
+                              {(socio.dni || emergency.hasContact) && (
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-zinc-400">
+                                  {socio.dni && (
+                                    <span className="font-mono tabular-nums whitespace-nowrap">
+                                      DNI {socio.dni}
+                                    </span>
+                                  )}
+                                  {emergency.hasContact && (
+                                    <span className="inline-flex items-center gap-1 whitespace-nowrap text-amber-300/90">
+                                      <Phone className="h-3 w-3 shrink-0" />
+                                      <span>Emerg.: {emergency.label}</span>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
                           </div>
                         </td>
                         <td className="px-3 py-3 font-mono text-xs text-zinc-300 tabular-nums whitespace-nowrap">
@@ -1859,6 +1958,19 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                           <p className="mt-0.5 font-mono text-xs text-zinc-400 tabular-nums">
                             {socio.telefono} · Vence {formatDateAR(socio.fecha_vencimiento)}
                           </p>
+                          {(socio.dni || formatEmergencyContact(socio).hasContact) && (
+                            <p className="mt-0.5 text-[11px] text-zinc-400">
+                              {socio.dni ? (
+                                <span className="font-mono tabular-nums">DNI {socio.dni}</span>
+                              ) : null}
+                              {socio.dni && formatEmergencyContact(socio).hasContact ? ' · ' : null}
+                              {formatEmergencyContact(socio).hasContact ? (
+                                <span className="text-amber-300/90">
+                                  Emerg.: {formatEmergencyContact(socio).label}
+                                </span>
+                              ) : null}
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -2079,26 +2191,87 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                   maxLength={100}
                   autoFocus
                   value={newNombre}
-                  onChange={(e) => setNewNombre(e.target.value)}
+                  onChange={(e) => {
+                    setNewNombre(e.target.value);
+                    setNewHomonymWarning(null);
+                    setNewConfirmHomonym(false);
+                  }}
                   placeholder="Ej. Julián Álvarez"
                   className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
                 />
               </div>
 
-              <div>
-                <label htmlFor="new-telefono" className="block text-xs font-medium text-zinc-300">
-                  Teléfono WhatsApp (formato 54911...)
-                </label>
-                <input
-                  id="new-telefono"
-                  type="tel"
-                  required
-                  maxLength={20}
-                  value={newTelefono}
-                  onChange={(e) => setNewTelefono(e.target.value)}
-                  placeholder="5491155443322"
-                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none tabular-nums"
-                />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="new-telefono" className="block text-xs font-medium text-zinc-300">
+                    Teléfono WhatsApp
+                  </label>
+                  <input
+                    id="new-telefono"
+                    type="tel"
+                    required
+                    maxLength={20}
+                    value={newTelefono}
+                    onChange={(e) => {
+                      setNewTelefono(e.target.value);
+                      setNewHomonymWarning(null);
+                      setNewConfirmHomonym(false);
+                    }}
+                    placeholder="5491155443322"
+                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="new-dni" className="block text-xs font-medium text-zinc-300">
+                    DNI (opcional)
+                  </label>
+                  <input
+                    id="new-dni"
+                    type="text"
+                    maxLength={20}
+                    value={newDni}
+                    onChange={(e) => {
+                      setNewDni(e.target.value);
+                      setNewHomonymWarning(null);
+                      setNewConfirmHomonym(false);
+                    }}
+                    placeholder="Ej. 34567890"
+                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="new-emergencia-nombre" className="block text-xs font-medium text-zinc-300">
+                    Contacto de emergencia (opcional)
+                  </label>
+                  <input
+                    id="new-emergencia-nombre"
+                    type="text"
+                    maxLength={80}
+                    value={newEmergencyNombre}
+                    onChange={(e) => setNewEmergencyNombre(e.target.value)}
+                    placeholder="Ej. María - Madre"
+                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="new-emergencia-tel" className="block text-xs font-medium text-zinc-300">
+                    Teléfono de emergencia (opcional)
+                  </label>
+                  <input
+                    id="new-emergencia-tel"
+                    type="tel"
+                    maxLength={20}
+                    value={newEmergencyTelefono}
+                    onChange={(e) => setNewEmergencyTelefono(e.target.value)}
+                    placeholder="Ej. 11 5555-4444"
+                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none tabular-nums"
+                  />
+                </div>
               </div>
 
               {/* Editable Expiration Date */}
@@ -2346,6 +2519,33 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 )}
               </div>
 
+              {newHomonymWarning && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-200"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <p className="leading-relaxed">
+                      Posible duplicado: ya existe{' '}
+                      <strong className="text-white">{newHomonymWarning.nombre}</strong> (
+                      {newHomonymWarning.telefono}, vence{' '}
+                      {formatDateAR(newHomonymWarning.fecha_vencimiento)}). Si es otra persona,
+                      cargá su DNI o confirmá abajo.
+                    </p>
+                  </div>
+                  <label className="mt-2.5 flex cursor-pointer items-start gap-2 border-t border-amber-500/20 pt-2.5 font-medium text-amber-100">
+                    <input
+                      type="checkbox"
+                      checked={newConfirmHomonym}
+                      onChange={(e) => setNewConfirmHomonym(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 shrink-0 rounded border-amber-400 bg-zinc-950 text-amber-500 focus:ring-amber-500"
+                    />
+                    <span>Confirmo que es otra persona y deseo registrarlo igual.</span>
+                  </label>
+                </div>
+              )}
+
               {newError && (
                 <p role="alert" className="text-xs text-red-400">
                   {newError}
@@ -2356,14 +2556,20 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 <button
                   type="button"
                   onClick={handleCloseNew}
-                  className="min-h-[44px] rounded-lg border border-zinc-700 px-4 text-sm font-medium text-zinc-300 hover:bg-zinc-800"
+                  disabled={newSubmitting}
+                  className="min-h-[44px] rounded-lg border border-zinc-700 px-4 text-sm font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  disabled={newSubmitting || newFichaCompressing || newFotoCompressing}
-                  className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
+                  disabled={
+                    newSubmitting ||
+                    newFichaCompressing ||
+                    newFotoCompressing ||
+                    (Boolean(newHomonymWarning) && !newConfirmHomonym)
+                  }
+                  className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-zinc-700 disabled:text-zinc-400"
                 >
                   {newSubmitting
                     ? 'Guardando...'
@@ -2572,20 +2778,109 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                 />
               </div>
 
-              <div>
-                <label htmlFor="edit-telefono" className="block text-xs font-medium text-zinc-300">
-                  Teléfono / WhatsApp
-                </label>
-                <input
-                  id="edit-telefono"
-                  type="tel"
-                  required
-                  maxLength={20}
-                  value={editTelefono}
-                  onChange={(e) => setEditTelefono(e.target.value)}
-                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
-                />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="edit-telefono" className="block text-xs font-medium text-zinc-300">
+                    Teléfono / WhatsApp
+                  </label>
+                  <input
+                    id="edit-telefono"
+                    type="tel"
+                    required
+                    maxLength={20}
+                    value={editTelefono}
+                    onChange={(e) => setEditTelefono(e.target.value)}
+                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="edit-dni" className="block text-xs font-medium text-zinc-300">
+                    DNI (opcional)
+                  </label>
+                  <input
+                    id="edit-dni"
+                    type="text"
+                    maxLength={20}
+                    value={editDni}
+                    onChange={(e) => setEditDni(e.target.value)}
+                    placeholder="Ej. 34567890"
+                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none tabular-nums"
+                  />
+                </div>
               </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="edit-emergencia-nombre" className="block text-xs font-medium text-zinc-300">
+                    Contacto de emergencia (opcional)
+                  </label>
+                  <input
+                    id="edit-emergencia-nombre"
+                    type="text"
+                    maxLength={80}
+                    value={editEmergencyNombre}
+                    onChange={(e) => setEditEmergencyNombre(e.target.value)}
+                    placeholder="Ej. María - Madre"
+                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="edit-emergencia-tel" className="block text-xs font-medium text-zinc-300">
+                    Teléfono de emergencia (opcional)
+                  </label>
+                  <input
+                    id="edit-emergencia-tel"
+                    type="tel"
+                    maxLength={20}
+                    value={editEmergencyTelefono}
+                    onChange={(e) => setEditEmergencyTelefono(e.target.value)}
+                    placeholder="Ej. 11 5555-4444"
+                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none tabular-nums"
+                  />
+                </div>
+              </div>
+
+              {(() => {
+                const editEmergency = formatEmergencyContact({
+                  contacto_emergencia_nombre: editEmergencyNombre,
+                  contacto_emergencia_telefono: editEmergencyTelefono,
+                });
+                if (!editEmergency.hasContact) return null;
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs">
+                    <div className="min-w-0">
+                      <span className="block text-[11px] font-semibold uppercase tracking-wide text-amber-300">
+                        Contacto de emergencia
+                      </span>
+                      <span className="font-medium text-zinc-100">{editEmergency.label}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {editEmergency.telHref && (
+                        <a
+                          href={editEmergency.telHref}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-500 px-2.5 text-xs font-bold text-zinc-950 hover:bg-amber-400"
+                        >
+                          <Phone className="h-3.5 w-3.5" />
+                          <span>Llamar</span>
+                        </a>
+                      )}
+                      {editEmergency.whatsappHref && (
+                        <a
+                          href={editEmergency.whatsappHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-amber-400/50 bg-zinc-950 px-2.5 text-xs font-semibold text-amber-200 hover:bg-zinc-900"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          <span>WhatsApp</span>
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div>
                 <label htmlFor="edit-vencimiento" className="block text-xs font-medium text-zinc-300">
@@ -2816,14 +3111,15 @@ export const ReceptionView: React.FC<ReceptionViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setEditTarget(null)}
-                    className="min-h-[44px] rounded-lg border border-zinc-700 px-4 text-sm font-medium text-zinc-300 hover:bg-zinc-800"
+                    disabled={editSubmitting}
+                    className="min-h-[44px] rounded-lg border border-zinc-700 px-4 text-sm font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                   >
                     Cancelar
                   </button>
                   <button
                     type="submit"
                     disabled={editSubmitting || editFotoCompressing || editFichaCompressing}
-                    className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
+                    className="min-h-[44px] rounded-lg bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-zinc-700 disabled:text-zinc-400"
                   >
                     {editSubmitting ? 'Guardando...' : 'Guardar Cambios'}
                   </button>

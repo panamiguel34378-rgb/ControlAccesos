@@ -6,16 +6,21 @@ import {
   CameraOff,
   CheckCircle2,
   Keyboard,
+  MessageCircle,
+  Phone,
   RefreshCw,
   Search,
+  ShieldAlert,
   Sun,
   User,
   UserCheck,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
   countIngresosHoy,
   findManualSocioMatches,
+  formatEmergencyContact,
   resolveManualAccessInput,
   TotemCheckOutcome,
 } from '../services/gymRepository';
@@ -44,6 +49,7 @@ interface FeedbackOverlayState {
   title: string;
   subtitle: string;
   socioNombre?: string;
+  socio?: Socio | null;
   photoUrl?: string | null;
 }
 
@@ -127,6 +133,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
   const [rescanAlert, setRescanAlert] = useState<RescanAlertState | null>(null);
   const [rescanError, setRescanError] = useState<string | null>(null);
   const [resolvingRescan, setResolvingRescan] = useState(false);
+  const [lastValidatedSocio, setLastValidatedSocio] = useState<Socio | null>(null);
   const [usbFocused, setUsbFocused] = useState(true);
 
   const today = getTodayISO();
@@ -200,6 +207,10 @@ export const TotemView: React.FC<TotemViewProps> = ({
         return;
       }
 
+      if (result.socio) {
+        setLastValidatedSocio(result.socio);
+      }
+
       if (result.kind === 'rescan_warning' && result.socio) {
         if (overlayTimerRef.current) {
           window.clearTimeout(overlayTimerRef.current);
@@ -230,6 +241,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
             title: `¡BIENVENIDO, ${result.socio.nombre.toUpperCase()}!`,
             subtitle: diasMsg,
             socioNombre: result.socio.nombre,
+            socio: result.socio,
             photoUrl: result.photoUrl,
           },
           3000
@@ -248,6 +260,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
             title: result.socio ? result.socio.nombre.toUpperCase() : 'ACCESO DENEGADO',
             subtitle,
             socioNombre: result.socio?.nombre,
+            socio: result.socio,
             photoUrl: result.photoUrl,
           },
           3500
@@ -265,6 +278,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
     try {
       await onCommitRescan(current.socio, allow);
       setRescanAlert(null);
+      setLastValidatedSocio(current.socio);
 
       if (allow) {
         playAccessGrantedSound();
@@ -277,6 +291,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
                 ? 'Pase vence hoy · Habilitado por recepción'
                 : `Te quedan ${current.dias} ${current.dias === 1 ? 'día' : 'días'}`,
             socioNombre: current.socio.nombre,
+            socio: current.socio,
             photoUrl: current.photoUrl,
           },
           2500
@@ -289,6 +304,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
             title: 'INGRESO BLOQUEADO',
             subtitle: `${current.socio.nombre.toUpperCase()} · Carnet ya utilizado hoy (${current.previousEntryTime} hs)`,
             socioNombre: current.socio.nombre,
+            socio: current.socio,
             photoUrl: current.photoUrl,
           },
           2800
@@ -515,10 +531,10 @@ export const TotemView: React.FC<TotemViewProps> = ({
             </div>
           </div>
 
-          {/* Manual Search / Check-in by Name, Phone or Token */}
+          {/* Manual Search / Check-in by Name, DNI, Phone or Token */}
           <form onSubmit={handleManualSubmit} className="mt-4 space-y-2">
             <label htmlFor="manual-access-search" className="block text-xs font-medium text-zinc-300">
-              Ingreso manual (buscar socio por nombre, teléfono o token QR)
+              Ingreso manual (buscar socio por nombre, DNI, teléfono o token QR)
             </label>
             <div className="flex gap-2">
               <div className="relative flex-1">
@@ -543,7 +559,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
                     setManualError(null);
                     setManualQuery(e.target.value);
                   }}
-                  placeholder="Escribí nombre, teléfono o pegá el token QR..."
+                  placeholder="Escribí nombre, DNI, teléfono o pegá el token QR..."
                   className="min-h-[44px] w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
                 />
               </div>
@@ -572,6 +588,7 @@ export const TotemView: React.FC<TotemViewProps> = ({
                           {socio.nombre}
                         </p>
                         <p className="font-mono text-xs text-zinc-400 tabular-nums">
+                          {socio.dni ? `DNI ${socio.dni} · ` : ''}
                           {socio.telefono}
                         </p>
                       </div>
@@ -598,6 +615,73 @@ export const TotemView: React.FC<TotemViewProps> = ({
               </p>
             )}
           </form>
+
+          {/* Persistent Quick Emergency Card for Last Validated Member */}
+          {lastValidatedSocio && (
+            <div className="mt-4 rounded-xl border border-zinc-800 bg-zinc-950 p-3.5">
+              {(() => {
+                const emergency = formatEmergencyContact(lastValidatedSocio);
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
+                        <span className="truncate text-xs font-semibold text-zinc-100">
+                          Última ficha validada: {lastValidatedSocio.nombre}
+                        </span>
+                        {lastValidatedSocio.dni && (
+                          <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                            DNI {lastValidatedSocio.dni}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-xs text-zinc-400">
+                        Contacto de emergencia:{' '}
+                        <strong
+                          className={
+                            emergency.hasContact ? 'font-medium text-amber-300' : 'font-normal text-zinc-500'
+                          }
+                        >
+                          {emergency.label}
+                        </strong>
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {emergency.telHref && (
+                        <a
+                          href={emergency.telHref}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-amber-500 px-3 text-xs font-bold text-zinc-950 hover:bg-amber-400"
+                        >
+                          <Phone className="h-3.5 w-3.5" />
+                          <span>Llamar emergencia</span>
+                        </a>
+                      )}
+                      {emergency.whatsappHref && (
+                        <a
+                          href={emergency.whatsappHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 text-xs font-medium text-zinc-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          <span>WhatsApp</span>
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setLastValidatedSocio(null)}
+                        aria-label="Cerrar ficha rápida"
+                        className="flex h-9 w-9 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
 
           {/* Camera Toggle & Preview */}
           <div className="mt-5 border-t border-zinc-800 pt-5">
@@ -790,7 +874,39 @@ export const TotemView: React.FC<TotemViewProps> = ({
             {overlay.subtitle}
           </p>
 
-          <p className="mt-10 text-xs font-medium tracking-wide text-white/75">
+          {overlay.socio && (() => {
+            const emergency = formatEmergencyContact(overlay.socio);
+            if (!overlay.socio.dni && !emergency.hasContact) return null;
+            return (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="mt-6 flex flex-wrap items-center justify-center gap-3 rounded-2xl border border-white/25 bg-zinc-950/80 px-5 py-3 text-left text-xs text-zinc-100 shadow-xl backdrop-blur-sm"
+              >
+                {overlay.socio.dni && (
+                  <span className="font-mono font-semibold tabular-nums text-white">
+                    DNI {overlay.socio.dni}
+                  </span>
+                )}
+                {emergency.hasContact && (
+                  <span className="text-amber-300 font-medium">
+                    Emergencia: <strong className="text-white">{emergency.label}</strong>
+                  </span>
+                )}
+                {emergency.telHref && (
+                  <a
+                    href={emergency.telHref}
+                    onClick={(e) => e.stopPropagation()}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-500 px-3 text-xs font-bold text-zinc-950 hover:bg-amber-400"
+                  >
+                    <Phone className="h-3.5 w-3.5" />
+                    <span>Llamar</span>
+                  </a>
+                )}
+              </div>
+            );
+          })()}
+
+          <p className="mt-8 text-xs font-medium tracking-wide text-white/75">
             Tocá la pantalla para cerrar o esperá un instante
           </p>
         </div>
@@ -827,6 +943,34 @@ export const TotemView: React.FC<TotemViewProps> = ({
             <p className="mt-5 font-display text-3xl font-bold text-white">
               {rescanAlert.socio.nombre}
             </p>
+
+            {(() => {
+              const emergency = formatEmergencyContact(rescanAlert.socio);
+              if (!rescanAlert.socio.dni && !emergency.hasContact) return null;
+              return (
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-2.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3.5 py-2 text-xs">
+                  {rescanAlert.socio.dni && (
+                    <span className="font-mono text-zinc-300 tabular-nums">
+                      DNI {rescanAlert.socio.dni}
+                    </span>
+                  )}
+                  {emergency.hasContact && (
+                    <span className="text-amber-300">
+                      Emerg.: <strong className="text-zinc-100">{emergency.label}</strong>
+                    </span>
+                  )}
+                  {emergency.telHref && (
+                    <a
+                      href={emergency.telHref}
+                      className="inline-flex min-h-[30px] items-center gap-1 rounded-md bg-amber-500 px-2.5 text-[11px] font-bold text-zinc-950 hover:bg-amber-400"
+                    >
+                      <Phone className="h-3 w-3" />
+                      <span>Llamar</span>
+                    </a>
+                  )}
+                </div>
+              );
+            })()}
 
             <p className="mt-2 text-sm font-medium text-amber-300 tabular-nums">
               Ya registró {rescanAlert.previousEntriesToday}{' '}
